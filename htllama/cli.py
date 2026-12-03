@@ -96,21 +96,40 @@ def _cmd_build(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
     return 0
 
 
-def _cmd_run(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
-    _apply_common_overrides(args, cfg)
-    repo_dir = ensure_repo(cfg)
-    commit_info = checkout_commit(repo_dir, args.commit, cfg.build.reference_repo)
-    print(f"Checked out {commit_info.short_sha} ({commit_info.full_sha}): {commit_info.subject}")
-    llama_bench_bin = build_llama_bench(
-        repo_dir, cfg.builds_dir, commit_info, cfg.build, rebuild=args.rebuild
+def _add_compare_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--compare-arg",
+        action="append",
+        dest="compare_args",
+        default=[],
+        help="Extra argument passed to compare-llama-bench.py (repeatable)",
     )
 
+
+def _run_commits(
+    commits: list[str],
+    args: argparse.Namespace,
+    cfg: HTLlamaConfig,
+    wait: bool,
+) -> int:
+    _apply_common_overrides(args, cfg)
+    repo_dir = ensure_repo(cfg)
+
+    targets = []
+    for commit in commits:
+        commit_info = checkout_commit(repo_dir, commit, cfg.build.reference_repo)
+        print(f"Checked out {commit_info.short_sha} ({commit_info.full_sha}): {commit_info.subject}")
+        llama_bench_bin = build_llama_bench(
+            repo_dir, cfg.builds_dir, commit_info, cfg.build, rebuild=args.rebuild
+        )
+        targets.append((commit_info, llama_bench_bin))
+
     models = args.models if args.models else cfg.bench.default_models
-    run_dir = create_run_dir(cfg.runs_dir, commit_info.short_sha)
+    label = "_vs_".join(c.short_sha for c, _ in targets)
+    run_dir = create_run_dir(cfg.runs_dir, label)
     cluster_id, submit_file = submit_benchmark_jobs(
         run_dir=run_dir,
-        llama_bench_bin=llama_bench_bin,
-        commit_info=commit_info,
+        targets=targets,
         models=models,
         condor_cfg=cfg.condor,
         bench_cfg=cfg.bench,
@@ -125,14 +144,34 @@ def _cmd_run(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
     if args.dry_run:
         return 0
 
-    if args.wait and cluster_id is not None:
+    if wait and cluster_id is not None:
         print(f"Waiting for HTCondor cluster {cluster_id}...")
         rc = wait_for_cluster(cfg.condor.condor_dir, run_dir, cluster_id)
         if rc != 0:
             print(f"condor_wait exited with status {rc}", file=sys.stderr)
             return rc
-        summarize_results(run_dir)
+        return summarize_results(
+            run_dir,
+            repo_dir=repo_dir,
+            compare_args=getattr(args, "compare_args", None),
+        )
     return 0
+
+
+def _cmd_run(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
+    commits = [args.commit]
+    if args.compare_commit:
+        commits.append(args.compare_commit)
+    return _run_commits(commits, args, cfg, wait=args.wait)
+
+
+def _cmd_compare(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
+    return _run_commits(
+        [args.baseline, args.compare],
+        args,
+        cfg,
+        wait=not args.no_wait,
+    )
 
 
 def _cmd_status(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
@@ -148,8 +187,12 @@ def _cmd_results(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
         else:
             print(f"Run directory not found: {args.run_dir}", file=sys.stderr)
             return 1
-    summarize_results(target)
-    return 0
+    repo_dir = cfg.workspace_dir / "llama.cpp"
+    return summarize_results(
+        target,
+        repo_dir=repo_dir if repo_dir.exists() else None,
+        compare_args=args.compare_args,
+    )
 
 
 def _cmd_models(_args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
@@ -175,11 +218,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="Path to htllama.toml config file")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_run = sub.add_parser("run", help="Checkout commit, build CUDA llama-bench, and submit HTCondor jobs")
-    p_run.add_argument("commit", help="llama.cpp commit SHA, tag, or branch")
+    p_run = sub.add_parser("run", help="Checkout commit(s), build CUDA llama-bench, and submit HTCondor jobs")
+    p_run.add_argument("commit", help="llama.cpp commit SHA, tag, or branch (baseline if second commit is given)")
+    p_run.add_argument("compare_commit", nargs="?", help="Optional second commit to compare against the first")
     _add_build_flags(p_run)
     _add_bench_flags(p_run)
+    _add_compare_flags(p_run)
     p_run.set_defaults(func=_cmd_run)
+
+    p_compare = sub.add_parser("compare", help="Benchmark two commits on HTCondor and compare with compare-llama-bench.py")
+    p_compare.add_argument("baseline", help="Baseline llama.cpp commit SHA, tag, or branch")
+    p_compare.add_argument("compare", help="Commit to compare against baseline")
+    _add_build_flags(p_compare)
+    _add_bench_flags(p_compare)
+    _add_compare_flags(p_compare)
+    p_compare.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Submit jobs and exit without waiting for compare-llama-bench.py",
+    )
+    p_compare.set_defaults(func=_cmd_compare)
 
     p_build = sub.add_parser("build", help="Checkout commit and build CUDA llama-bench only")
     p_build.add_argument("commit", help="llama.cpp commit SHA, tag, or branch")
@@ -190,8 +248,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("cluster_id", nargs="?", type=int, help="Optional HTCondor cluster ID")
     p_status.set_defaults(func=_cmd_status)
 
-    p_results = sub.add_parser("results", help="Summarize benchmark JSON results for a run directory")
+    p_results = sub.add_parser("results", help="Summarize or compare benchmark JSON results for a run directory")
     p_results.add_argument("run_dir", help="Path or name of run directory under runs/")
+    _add_compare_flags(p_results)
     p_results.set_defaults(func=_cmd_results)
 
     p_models = sub.add_parser("models", help="List GGUF models in models_dir")

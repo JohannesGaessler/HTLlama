@@ -16,6 +16,9 @@ from htllama.git_build import CommitInfo
 @dataclass
 class BenchJobSpec:
     job_index: int
+    commit_sha: str
+    short_sha: str
+    llama_bench_bin: str
     model_path: str
     model_name: str
     gpu_filter: str | None
@@ -47,9 +50,9 @@ def resolve_model_path(model: str, models_dir: str) -> Path:
     return Path(models_dir) / model
 
 
-def create_run_dir(runs_dir: Path, short_sha: str) -> Path:
+def create_run_dir(runs_dir: Path, label: str) -> Path:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = runs_dir / f"{ts}_{short_sha}"
+    run_dir = runs_dir / f"{ts}_{label}"
     (run_dir / "jobs").mkdir(parents=True, exist_ok=True)
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
     (run_dir / "results").mkdir(parents=True, exist_ok=True)
@@ -82,8 +85,7 @@ def _format_require_gpus(gpu_filter: str) -> str:
 
 def submit_benchmark_jobs(
     run_dir: Path,
-    llama_bench_bin: Path,
-    commit_info: CommitInfo,
+    targets: list[tuple[CommitInfo, Path]],
     models: list[str],
     condor_cfg: CondorConfig,
     bench_cfg: BenchConfig,
@@ -97,61 +99,64 @@ def submit_benchmark_jobs(
 
     job_specs: list[BenchJobSpec] = []
     idx = 0
-    for model in models:
-        model_path = resolve_model_path(model, bench_cfg.models_dir)
-        if check_models and not model_path.exists():
-            raise FileNotFoundError(
-                f"Model not found locally: {model_path} (pass --no-check-model if it only exists on execution nodes)"
-            )
-        for gpu_filter in filters:
-            safe_model = _sanitize_name(model_path.stem)
-            safe_gpu = _sanitize_name(gpu_filter) if gpu_filter else "anygpu"
-            result_file = f"bench_{idx:02d}_{safe_model}_{safe_gpu}.json"
-            wrapper_rel = f"jobs/run_{idx:02d}.sh"
-            wrapper_abs = run_dir / wrapper_rel
-
-            cmd_str = " ".join(
-                shlex.quote(x)
-                for x in ["./llama-bench", "-m", str(model_path), "-o", "json", *base_bench_args]
-            )
-            script_content = "\n".join(
-                [
-                    "#!/usr/bin/env bash",
-                    "set -euo pipefail",
-                    'echo "=== HTLlama Benchmark Job ==="',
-                    'echo "Host: $(hostname)"',
-                    'echo "Date: $(date -Iseconds)"',
-                    f'echo "Commit: {commit_info.full_sha}"',
-                    f'echo "Model: {model_path}"',
-                    'echo "CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-unset}"',
-                    "if command -v nvidia-smi >/dev/null 2>&1; then",
-                    "  nvidia-smi -L || true",
-                    "fi",
-                    "chmod +x ./llama-bench",
-                    f"{cmd_str} > {shlex.quote(result_file)}",
-                    f'echo "Benchmark finished: {result_file}"',
-                    "",
-                ]
-            )
-            wrapper_abs.write_text(script_content)
-            wrapper_abs.chmod(0o755)
-
-            job_specs.append(
-                BenchJobSpec(
-                    job_index=idx,
-                    model_path=str(model_path),
-                    model_name=model_path.name,
-                    gpu_filter=gpu_filter,
-                    bench_args=base_bench_args,
-                    wrapper_script=wrapper_rel,
-                    result_file=result_file,
+    for commit_info, llama_bench_bin in targets:
+        for model in models:
+            model_path = resolve_model_path(model, bench_cfg.models_dir)
+            if check_models and not model_path.exists():
+                raise FileNotFoundError(
+                    f"Model not found locally: {model_path} (pass --no-check-model if it only exists on execution nodes)"
                 )
-            )
-            idx += 1
+            for gpu_filter in filters:
+                safe_model = _sanitize_name(model_path.stem)
+                safe_gpu = _sanitize_name(gpu_filter) if gpu_filter else "anygpu"
+                result_file = f"bench_{idx:02d}_{commit_info.short_sha}_{safe_model}_{safe_gpu}.json"
+                wrapper_rel = f"jobs/run_{idx:02d}.sh"
+                wrapper_abs = run_dir / wrapper_rel
+
+                cmd_str = " ".join(
+                    shlex.quote(x)
+                    for x in ["./llama-bench", "-m", str(model_path), "-o", "json", *base_bench_args]
+                )
+                script_content = "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        'echo "=== HTLlama Benchmark Job ==="',
+                        'echo "Host: $(hostname)"',
+                        'echo "Date: $(date -Iseconds)"',
+                        f'echo "Commit: {commit_info.full_sha}"',
+                        f'echo "Model: {model_path}"',
+                        'echo "CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-unset}"',
+                        "if command -v nvidia-smi >/dev/null 2>&1; then",
+                        "  nvidia-smi -L || true",
+                        "fi",
+                        "chmod +x ./llama-bench",
+                        f"{cmd_str} > {shlex.quote(result_file)}",
+                        f'echo "Benchmark finished: {result_file}"',
+                        "",
+                    ]
+                )
+                wrapper_abs.write_text(script_content)
+                wrapper_abs.chmod(0o755)
+
+                job_specs.append(
+                    BenchJobSpec(
+                        job_index=idx,
+                        commit_sha=commit_info.full_sha,
+                        short_sha=commit_info.short_sha,
+                        llama_bench_bin=str(llama_bench_bin),
+                        model_path=str(model_path),
+                        model_name=model_path.name,
+                        gpu_filter=gpu_filter,
+                        bench_args=base_bench_args,
+                        wrapper_script=wrapper_rel,
+                        result_file=result_file,
+                    )
+                )
+                idx += 1
 
     submit_lines = [
         "universe = vanilla",
-        f"transfer_input_files = {llama_bench_bin}",
         "should_transfer_files = YES",
         "when_to_transfer_output = ON_EXIT",
         f"request_cpus = {condor_cfg.request_cpus}",
@@ -161,24 +166,28 @@ def submit_benchmark_jobs(
         "output = logs/job_$(Cluster)_$(Process).out",
         "error = logs/job_$(Cluster)_$(Process).err",
         "log = logs/condor_$(Cluster).log",
-        f'+HTLlamaCommit = "{commit_info.full_sha}"',
     ]
     for line in condor_cfg.extra_submit_lines:
         submit_lines.append(line)
 
-    submit_lines.append("")
+    submit_lines.extend(
+        [
+            "executable = $(wrapper_script)",
+            "transfer_input_files = $(llama_bench_bin)",
+            "transfer_output_files = $(result_file)",
+            'transfer_output_remaps = "$(result_file) = results/$(result_file)"',
+            '+HTLlamaCommit = "$(commit_sha)"',
+            "require_gpus = $(gpu_req)",
+            "queue wrapper_script, llama_bench_bin, result_file, commit_sha, gpu_req from (",
+        ]
+    )
     for spec in job_specs:
-        submit_lines.append(f"executable = {spec.wrapper_script}")
-        submit_lines.append(f"transfer_output_files = {spec.result_file}")
+        gpu_req = _format_require_gpus(spec.gpu_filter) if spec.gpu_filter else "true"
         submit_lines.append(
-            f'transfer_output_remaps = "{spec.result_file} = results/{spec.result_file}"'
+            f"    {spec.wrapper_script}, {spec.llama_bench_bin}, {spec.result_file}, {spec.commit_sha}, {gpu_req}"
         )
-        if spec.gpu_filter:
-            submit_lines.append(f"require_gpus = {_format_require_gpus(spec.gpu_filter)}")
-        else:
-            submit_lines.append("require_gpus = true")
-        submit_lines.append("queue 1")
-        submit_lines.append("")
+    submit_lines.append(")")
+    submit_lines.append("")
 
     submit_file = run_dir / "bench.sub"
     submit_file.write_text("\n".join(submit_lines))
@@ -203,14 +212,17 @@ def submit_benchmark_jobs(
         if match:
             cluster_id = int(match.group(1))
 
-    meta = {
+    meta: dict[str, object] = {
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "commit": asdict(commit_info),
-        "llama_bench_bin": str(llama_bench_bin),
+        "commits": [asdict(c) for c, _ in targets],
         "cluster_id": cluster_id,
         "submit_file": str(submit_file),
         "jobs": [asdict(j) for j in job_specs],
     }
+    if len(targets) == 2:
+        meta["baseline_commit"] = targets[0][0].full_sha
+        meta["compare_commit"] = targets[1][0].full_sha
+
     (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     return cluster_id, submit_file
 
@@ -236,12 +248,70 @@ def print_status(condor_dir: str, cluster_id: int | None = None) -> int:
     return res.returncode
 
 
-def summarize_results(run_dir: Path) -> None:
+def compare_results(
+    run_dir: Path,
+    repo_dir: Path,
+    baseline_sha: str,
+    compare_sha: str,
+    extra_args: list[str] | None = None,
+) -> int:
     results_dir = run_dir / "results"
     files = sorted(results_dir.glob("*.json"))
     if not files:
         print(f"No JSON result files found in {results_dir}")
-        return
+        return 1
+
+    script_candidates = [
+        repo_dir / "scripts" / "compare-llama-bench.py",
+        repo_dir / "compare-llama-bench.py",
+    ]
+    compare_script = next((p for p in script_candidates if p.is_file()), None)
+    if compare_script is None:
+        raise FileNotFoundError(
+            f"compare-llama-bench.py not found in {repo_dir / 'scripts'} or {repo_dir}"
+        )
+
+    cmd = [
+        "python3",
+        str(compare_script),
+        "-t",
+        "llama-bench",
+        "-b",
+        baseline_sha,
+        "-c",
+        compare_sha,
+    ]
+    for f in files:
+        cmd.extend(["-i", str(f)])
+    if extra_args:
+        cmd.extend(extra_args)
+
+    print(f"\nComparing {baseline_sha[:9]} vs {compare_sha[:9]} using {compare_script.name}:")
+    res = subprocess.run(cmd, cwd=repo_dir, text=True)
+    return res.returncode
+
+
+def summarize_results(
+    run_dir: Path,
+    repo_dir: Path | None = None,
+    compare_args: list[str] | None = None,
+) -> int:
+    meta_file = run_dir / "run_meta.json"
+    if meta_file.is_file() and repo_dir is not None and repo_dir.exists():
+        try:
+            meta = json.loads(meta_file.read_text())
+            baseline = meta.get("baseline_commit")
+            compare = meta.get("compare_commit")
+            if baseline and compare:
+                return compare_results(run_dir, repo_dir, baseline, compare, compare_args)
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    results_dir = run_dir / "results"
+    files = sorted(results_dir.glob("*.json"))
+    if not files:
+        print(f"No JSON result files found in {results_dir}")
+        return 1
 
     rows: list[tuple[str, str, str, int, int, float, float]] = []
     for path in files:
@@ -259,17 +329,17 @@ def summarize_results(run_dir: Path) -> None:
             n_gen = int(entry.get("n_gen", 0))
             avg_ts = float(entry.get("avg_ts", 0.0))
             stddev_ts = float(entry.get("stddev_ts", 0.0))
-            test_name = f"pp{n_prompt}" if n_gen == 0 else (f"tg{n_gen}" if n_prompt == 0 else f"pp{n_prompt}+tg{n_gen}")
             rows.append((path.name, model, gpu, n_prompt, n_gen, avg_ts, stddev_ts))
 
     if not rows:
         print(f"No benchmark entries found in {results_dir}")
-        return
+        return 1
 
     print(f"\nBenchmark results for {run_dir}:")
-    header = f"{'File':<34} {'Model':<22} {'GPU':<24} {'Test':<10} {'tok/s':>10} {'±stddev':>9}"
+    header = f"{'File':<38} {'Model':<22} {'GPU':<24} {'Test':<10} {'tok/s':>10} {'±stddev':>9}"
     print(header)
     print("-" * len(header))
     for fname, model, gpu, n_prompt, n_gen, avg_ts, stddev_ts in rows:
         test_name = f"pp{n_prompt}" if n_gen == 0 else (f"tg{n_gen}" if n_prompt == 0 else f"pp{n_prompt}+tg{n_gen}")
-        print(f"{fname[:34]:<34} {model[:22]:<22} {gpu[:24]:<24} {test_name:<10} {avg_ts:10.2f} {stddev_ts:9.2f}")
+        print(f"{fname[:38]:<38} {model[:22]:<22} {gpu[:24]:<24} {test_name:<10} {avg_ts:10.2f} {stddev_ts:9.2f}")
+    return 0

@@ -20,6 +20,11 @@ Run directly via `./bin/htllama` or `python3 -m htllama` (or install with `pip i
 # Checkout, compile for CUDA, submit HTCondor jobs, and wait for results
 ./bin/htllama run b12680 -m Qwen3.5-0.8B-Q8_0.gguf --gpu "RTX 4090" --wait
 
+# Compare two commits using llama.cpp's scripts/compare-llama-bench.py
+./bin/htllama compare b12679 b12680 -m Qwen3.5-0.8B-Q8_0.gguf --gpu "RTX 4090"
+# Or via `run` with two commits:
+./bin/htllama run b12679 b12680 -m Qwen3.5-0.8B-Q8_0.gguf --gpu "RTX 4090" --wait
+
 # Benchmark across multiple models and GPUs
 ./bin/htllama run 12d47ba2f -m Qwen3.5-0.8B-Q8_0.gguf -m qwen_3.5-9b-q8_0.gguf --gpu "RTX 4090" --gpu "RTX 5090"
 
