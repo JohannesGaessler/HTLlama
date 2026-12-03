@@ -6,7 +6,7 @@ request_cpus = 8
 request_memory = "16 GB"
 request_disk = "2 GB"
 request_gpus = 1
-# Optional substring/regex matched against TARGET.GPUs_DeviceName, e.g. "RTX 4090" or "RTX 5090"
+# Optional substring/regex matched against GPU DeviceName, e.g. "RTX 4090" or "Tesla P40"
 # gpu_filter = "RTX 4090"
 extra_submit_lines = []
 
@@ -14,17 +14,39 @@ extra_submit_lines = []
 repo_url = "https://github.com/ggml-org/llama.cpp.git"
 # Used with --reference-if-able for fast cloning and as fallback fetch source for local commits
 reference_repo = "/home/johannesg/Projects/llama.cpp"
-# Target CUDA compute capabilities (e.g., 86=RTX 3090/A16, 89=RTX 4090, 120=RTX 5090)
-cuda_architectures = "86;89;120"
 build_type = "Release"
 shared_libs = false
 cmake_extra_args = []
 # 0 = auto-detect CPU count
 jobs = 0
+default_backends = ["cuda"]
+
+[backends.cuda]
+kind = "cuda"
+toolkit_dir = "/opt/cuda"
+architectures = "86;89;120"
+require_gpus = "NvidiaDriver =!= UNDEFINED && Capability >= 7.5"
+cmake_extra_args = []
+
+[backends.cuda11]
+kind = "cuda"
+toolkit_dir = "/opt/cuda-11.7"
+architectures = "61;70;75;80;86"
+c_compiler = "gcc-11"
+cxx_compiler = "g++-11"
+require_gpus = "NvidiaDriver =!= UNDEFINED && Capability >= 6.0 && Capability < 8.9"
+cmake_extra_args = ["-DGGML_CUDA_NCCL=OFF"]
+
+[backends.rocm]
+kind = "rocm"
+toolkit_dir = "/opt/rocm"
+architectures = "gfx906;gfx1030"
+require_gpus = "Rocm =!= UNDEFINED"
+cmake_extra_args = []
 
 [bench]
 models_dir = "/opt/models"
-default_models = ["Qwen3.5-0.8B-Q8_0.gguf"]
+default_models = ["qwen_3-1b-q4_0.gguf"]
 repetitions = 5
 n_prompt = "512"
 n_gen = "128"

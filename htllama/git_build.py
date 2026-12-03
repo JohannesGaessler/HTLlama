@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from htllama.config import BuildConfig, HTLlamaConfig
+from htllama.config import BackendConfig, BuildConfig, HTLlamaConfig
 
 
 @dataclass
@@ -19,9 +19,14 @@ class CommitInfo:
     commit_date: str
 
 
-def _run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
     print(f"+ {' '.join(cmd)}")
-    return subprocess.run(cmd, cwd=cwd, text=True, check=check)
+    return subprocess.run(cmd, cwd=cwd, env=env, text=True, check=check)
 
 
 def _run_capture(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -95,12 +100,13 @@ def build_llama_bench(
     builds_dir: Path,
     commit_info: CommitInfo,
     build_cfg: BuildConfig,
+    backend: BackendConfig,
     rebuild: bool = False,
 ) -> Path:
-    out_dir = builds_dir / commit_info.short_sha
+    out_dir = builds_dir / commit_info.short_sha / backend.name
     out_bin = out_dir / "llama-bench"
     if out_bin.is_file() and not rebuild:
-        print(f"Using cached llama-bench binary: {out_bin}")
+        print(f"Using cached llama-bench binary ({backend.name}): {out_bin}")
         return out_bin
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -108,6 +114,7 @@ def build_llama_bench(
     if rebuild and cmake_build_dir.exists():
         shutil.rmtree(cmake_build_dir)
 
+    env = os.environ.copy()
     cmake_cmd = [
         "cmake",
         "-S",
@@ -115,11 +122,53 @@ def build_llama_bench(
         "-B",
         str(cmake_build_dir),
         f"-DCMAKE_BUILD_TYPE={build_cfg.build_type}",
-        "-DGGML_CUDA=ON",
         f"-DBUILD_SHARED_LIBS={'ON' if build_cfg.shared_libs else 'OFF'}",
     ]
-    if build_cfg.cuda_architectures:
-        cmake_cmd.append(f"-DCMAKE_CUDA_ARCHITECTURES={build_cfg.cuda_architectures}")
+
+    if backend.c_compiler:
+        cmake_cmd.append(f"-DCMAKE_C_COMPILER={backend.c_compiler}")
+    if backend.cxx_compiler:
+        cmake_cmd.append(f"-DCMAKE_CXX_COMPILER={backend.cxx_compiler}")
+
+    if backend.kind == "cuda":
+        toolkit = Path(backend.toolkit_dir)
+        nvcc = toolkit / "bin" / "nvcc"
+        if not nvcc.is_file():
+            raise FileNotFoundError(f"CUDA nvcc not found at {nvcc}")
+        env["PATH"] = f"{toolkit / 'bin'}:{env.get('PATH', '')}"
+        env["CUDAToolkit_ROOT"] = str(toolkit)
+        cmake_cmd.extend(
+            [
+                "-DGGML_CUDA=ON",
+                f"-DCMAKE_CUDA_COMPILER={nvcc}",
+                f"-DCUDAToolkit_ROOT={toolkit}",
+            ]
+        )
+        if backend.architectures:
+            cmake_cmd.append(f"-DCMAKE_CUDA_ARCHITECTURES={backend.architectures}")
+        if backend.cxx_compiler:
+            cmake_cmd.append(f"-DCMAKE_CUDA_HOST_COMPILER={backend.cxx_compiler}")
+    elif backend.kind == "rocm":
+        toolkit = Path(backend.toolkit_dir)
+        hip_clang = toolkit / "lib" / "llvm" / "bin" / "clang++"
+        if not toolkit.is_dir():
+            raise FileNotFoundError(f"ROCm toolkit not found at {toolkit}")
+        env["HIP_PATH"] = str(toolkit)
+        env["ROCM_PATH"] = str(toolkit)
+        env["PATH"] = f"{toolkit / 'bin'}:{env.get('PATH', '')}"
+        if hip_clang.is_file():
+            env["HIPCXX"] = str(hip_clang)
+        cmake_cmd.extend(
+            [
+                "-DGGML_HIP=ON",
+                f"-DCMAKE_PREFIX_PATH={toolkit}",
+            ]
+        )
+        if backend.architectures:
+            cmake_cmd.append(f"-DAMDGPU_TARGETS={backend.architectures}")
+    else:
+        raise ValueError(f"Unsupported backend kind: {backend.kind}")
+
     if shutil.which("ninja"):
         cmake_cmd.extend(["-G", "Ninja"])
     if shutil.which("ccache"):
@@ -127,12 +176,17 @@ def build_llama_bench(
             [
                 "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
                 "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
-                "-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache",
             ]
         )
-    cmake_cmd.extend(build_cfg.cmake_extra_args)
+        if backend.kind == "cuda":
+            cmake_cmd.append("-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache")
+        elif backend.kind == "rocm":
+            cmake_cmd.append("-DCMAKE_HIP_COMPILER_LAUNCHER=ccache")
 
-    _run(cmake_cmd)
+    cmake_cmd.extend(build_cfg.cmake_extra_args)
+    cmake_cmd.extend(backend.cmake_extra_args)
+
+    _run(cmake_cmd, env=env)
 
     jobs = build_cfg.jobs if build_cfg.jobs > 0 else (os.cpu_count() or 8)
     _run(
@@ -144,7 +198,8 @@ def build_llama_bench(
             "llama-bench",
             "-j",
             str(jobs),
-        ]
+        ],
+        env=env,
     )
 
     candidates = [
@@ -165,12 +220,15 @@ def build_llama_bench(
         "short_sha": commit_info.short_sha,
         "subject": commit_info.subject,
         "commit_date": commit_info.commit_date,
+        "backend": backend.name,
+        "backend_kind": backend.kind,
+        "toolkit_dir": backend.toolkit_dir,
+        "architectures": backend.architectures,
         "built_at": datetime.now(timezone.utc).isoformat(),
-        "cuda_architectures": build_cfg.cuda_architectures,
         "build_type": build_cfg.build_type,
         "shared_libs": build_cfg.shared_libs,
         "cmake_cmd": cmake_cmd,
     }
     (out_dir / "build_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"Built llama-bench for {commit_info.short_sha}: {out_bin}")
+    print(f"Built llama-bench ({backend.name}) for {commit_info.short_sha}: {out_bin}")
     return out_bin

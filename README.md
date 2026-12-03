@@ -5,7 +5,7 @@ Automated benchmarking of `llama.cpp` commits on HTCondor GPU clusters using `ll
 ## Features
 
 - Checks out any `llama.cpp` commit, tag, or branch in a dedicated workspace (`workspaces/llama.cpp`) using `~/Projects/llama.cpp` as a local git reference if available.
-- Compiles `llama-bench` with CUDA (`-DGGML_CUDA=ON -DBUILD_SHARED_LIBS=OFF`) and caches binaries per commit under `builds/<short_sha>/`.
+- Compiles `llama-bench` per backend (`cuda` in `/opt/cuda`, `cuda11` in `/opt/cuda-11.7` for older NVIDIA GPUs, `rocm` in `/opt/rocm` for AMD GPUs) and caches binaries under `builds/<short_sha>/<backend>/`.
 - Generates per-job wrapper scripts and an HTCondor submit file (`bench.sub`), targeting `/opt/condor` and assuming GGUF models exist in `/opt/models` on all execution nodes.
 - Supports filtering GPUs via HTCondor `require_gpus` (e.g. `--gpu "RTX 4090"`), running across multiple models/GPUs, waiting for completion (`--wait`), and summarizing JSON results.
 
@@ -19,6 +19,12 @@ Run directly via `./bin/htllama` or `python3 -m htllama` (or install with `pip i
 
 # Checkout, compile for CUDA, submit HTCondor jobs, and wait for results
 ./bin/htllama run b12680 -m Qwen3.5-0.8B-Q8_0.gguf --gpu "RTX 4090" --wait
+
+# Benchmark on AMD (ROCm) and old NVIDIA (CUDA 11) GPUs
+./bin/htllama run b12680 -B rocm -B cuda11 -m qwen_3-1b-q4_0.gguf --wait
+
+# Or run across all configured backends (cuda, cuda11, rocm)
+./bin/htllama run b12680 -B all -m qwen_3-1b-q4_0.gguf --wait
 
 # Compare two commits using llama.cpp's scripts/compare-llama-bench.py
 ./bin/htllama compare b12679 b12680 -m Qwen3.5-0.8B-Q8_0.gguf --gpu "RTX 4090"

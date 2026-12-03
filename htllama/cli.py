@@ -11,13 +11,19 @@ from htllama.condor import (
     summarize_results,
     wait_for_cluster,
 )
-from htllama.config import HTLlamaConfig, load_config
+from htllama.config import BackendConfig, HTLlamaConfig, load_config
 from htllama.git_build import build_llama_bench, checkout_commit, ensure_repo
 
 
 def _apply_common_overrides(args: argparse.Namespace, cfg: HTLlamaConfig) -> None:
     if getattr(args, "cuda_arch", None):
-        cfg.build.cuda_architectures = args.cuda_arch
+        for b in cfg.backends.values():
+            if b.kind == "cuda":
+                b.architectures = args.cuda_arch
+    if getattr(args, "rocm_arch", None):
+        for b in cfg.backends.values():
+            if b.kind == "rocm":
+                b.architectures = args.rocm_arch
     if getattr(args, "jobs", None) is not None:
         cfg.build.jobs = args.jobs
     if getattr(args, "cpus", None) is not None:
@@ -36,8 +42,29 @@ def _apply_common_overrides(args: argparse.Namespace, cfg: HTLlamaConfig) -> Non
         cfg.bench.n_gpu_layers = args.ngl
 
 
+def _resolve_backends(args: argparse.Namespace, cfg: HTLlamaConfig) -> list[BackendConfig]:
+    requested = getattr(args, "backends", None) or cfg.build.default_backends
+    if "all" in requested:
+        return list(cfg.backends.values())
+    resolved: list[BackendConfig] = []
+    for name in requested:
+        if name not in cfg.backends:
+            available = ", ".join(cfg.backends.keys())
+            raise ValueError(f"Unknown backend '{name}'. Available: {available}, all")
+        resolved.append(cfg.backends[name])
+    return resolved
+
+
 def _add_build_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--cuda-arch", help="CMake CUDA architectures (e.g. 86;89;120)")
+    parser.add_argument(
+        "-B",
+        "--backend",
+        action="append",
+        dest="backends",
+        help="Target backend(s) to build/run: cuda, cuda11, rocm, or all (repeatable)",
+    )
+    parser.add_argument("--cuda-arch", help="Override CUDA architectures (e.g. 86;89;120)")
+    parser.add_argument("--rocm-arch", help="Override ROCm AMDGPU targets (e.g. gfx906;gfx1030)")
     parser.add_argument("-j", "--jobs", type=int, help="Parallel build jobs")
     parser.add_argument("--rebuild", action="store_true", help="Force rebuild even if cached")
 
@@ -89,10 +116,14 @@ def _add_bench_flags(parser: argparse.ArgumentParser) -> None:
 
 def _cmd_build(args: argparse.Namespace, cfg: HTLlamaConfig) -> int:
     _apply_common_overrides(args, cfg)
+    backends = _resolve_backends(args, cfg)
     repo_dir = ensure_repo(cfg)
     commit_info = checkout_commit(repo_dir, args.commit, cfg.build.reference_repo)
     print(f"Checked out {commit_info.short_sha} ({commit_info.full_sha}): {commit_info.subject}")
-    build_llama_bench(repo_dir, cfg.builds_dir, commit_info, cfg.build, rebuild=args.rebuild)
+    for backend in backends:
+        build_llama_bench(
+            repo_dir, cfg.builds_dir, commit_info, cfg.build, backend, rebuild=args.rebuild
+        )
     return 0
 
 
@@ -113,19 +144,23 @@ def _run_commits(
     wait: bool,
 ) -> int:
     _apply_common_overrides(args, cfg)
+    backends = _resolve_backends(args, cfg)
     repo_dir = ensure_repo(cfg)
 
     targets = []
+    label_commits = []
     for commit in commits:
         commit_info = checkout_commit(repo_dir, commit, cfg.build.reference_repo)
         print(f"Checked out {commit_info.short_sha} ({commit_info.full_sha}): {commit_info.subject}")
-        llama_bench_bin = build_llama_bench(
-            repo_dir, cfg.builds_dir, commit_info, cfg.build, rebuild=args.rebuild
-        )
-        targets.append((commit_info, llama_bench_bin))
+        label_commits.append(commit_info.short_sha)
+        for backend in backends:
+            llama_bench_bin = build_llama_bench(
+                repo_dir, cfg.builds_dir, commit_info, cfg.build, backend, rebuild=args.rebuild
+            )
+            targets.append((commit_info, backend, llama_bench_bin))
 
     models = args.models if args.models else cfg.bench.default_models
-    label = "_vs_".join(c.short_sha for c, _ in targets)
+    label = "_vs_".join(label_commits)
     run_dir = create_run_dir(cfg.runs_dir, label)
     cluster_id, submit_file = submit_benchmark_jobs(
         run_dir=run_dir,

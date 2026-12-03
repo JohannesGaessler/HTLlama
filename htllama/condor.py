@@ -9,7 +9,7 @@ import re
 import shlex
 import subprocess
 
-from htllama.config import BenchConfig, CondorConfig
+from htllama.config import BackendConfig, BenchConfig, CondorConfig
 from htllama.git_build import CommitInfo
 
 
@@ -18,10 +18,12 @@ class BenchJobSpec:
     job_index: int
     commit_sha: str
     short_sha: str
+    backend: str
     llama_bench_bin: str
     model_path: str
     model_name: str
     gpu_filter: str | None
+    require_gpus: str
     bench_args: list[str]
     wrapper_script: str
     result_file: str
@@ -83,9 +85,18 @@ def _format_require_gpus(gpu_filter: str) -> str:
     return f'regexp("{escaped}", DeviceName)'
 
 
+def _combine_require_gpus(backend_req: str, gpu_filter: str | None) -> str:
+    if not gpu_filter:
+        return backend_req or "true"
+    user_req = _format_require_gpus(gpu_filter)
+    if not backend_req or backend_req.strip().lower() == "true":
+        return user_req
+    return f"({backend_req}) && ({user_req})"
+
+
 def submit_benchmark_jobs(
     run_dir: Path,
-    targets: list[tuple[CommitInfo, Path]],
+    targets: list[tuple[CommitInfo, BackendConfig, Path]],
     models: list[str],
     condor_cfg: CondorConfig,
     bench_cfg: BenchConfig,
@@ -99,7 +110,7 @@ def submit_benchmark_jobs(
 
     job_specs: list[BenchJobSpec] = []
     idx = 0
-    for commit_info, llama_bench_bin in targets:
+    for commit_info, backend_cfg, llama_bench_bin in targets:
         for model in models:
             model_path = resolve_model_path(model, bench_cfg.models_dir)
             if check_models and not model_path.exists():
@@ -109,14 +120,79 @@ def submit_benchmark_jobs(
             for gpu_filter in filters:
                 safe_model = _sanitize_name(model_path.stem)
                 safe_gpu = _sanitize_name(gpu_filter) if gpu_filter else "anygpu"
-                result_file = f"bench_{idx:02d}_{commit_info.short_sha}_{safe_model}_{safe_gpu}.json"
+                result_file = (
+                    f"bench_{idx:02d}_{commit_info.short_sha}_{backend_cfg.name}_{safe_model}_{safe_gpu}.json"
+                )
                 wrapper_rel = f"jobs/run_{idx:02d}.sh"
                 wrapper_abs = run_dir / wrapper_rel
+                req_gpus = _combine_require_gpus(backend_cfg.require_gpus, gpu_filter)
 
                 cmd_str = " ".join(
                     shlex.quote(x)
                     for x in ["./llama-bench", "-m", str(model_path), "-o", "json", *base_bench_args]
                 )
+                lib_dir = (
+                    f"{backend_cfg.toolkit_dir}/lib"
+                    if backend_cfg.kind == "rocm"
+                    else f"{backend_cfg.toolkit_dir}/lib64"
+                )
+                rocm_setup = []
+                if backend_cfg.kind == "rocm":
+                    rocm_setup = [
+                        "# Map HTCondor AssignedGPUs (e.g. GPU2) via PCI BDFID to ROCm device index",
+                        'if [[ "${CUDA_VISIBLE_DEVICES:-}" == GPU* ]] || [[ "${_CONDOR_AssignedGPUs:-}" == GPU* ]]; then',
+                        "  unset CUDA_VISIBLE_DEVICES GPU_DEVICE_ORDINAL",
+                        '  ROCM_IDX=$(python3 - << \'PYEOF\'',
+                        "import os, re, subprocess",
+                        "assigned = [x.strip() for x in os.environ.get('_CONDOR_AssignedGPUs', '').split(',') if x.strip()]",
+                        "ad_path = os.environ.get('_CONDOR_MACHINE_AD', '')",
+                        "rocminfo_bin = '" + f"{backend_cfg.toolkit_dir}/bin/rocminfo" + "'",
+                        "if not assigned or not ad_path or not os.path.exists(ad_path):",
+                        "    print('')",
+                        "    raise SystemExit(0)",
+                        "ad_text = open(ad_path, errors='ignore').read()",
+                        "target_bdfs = []",
+                        "for gid in assigned:",
+                        "    m = re.search(rf'GPUs_{re.escape(gid)}\\s*=\\s*\\[([^\\]]+)\\]', ad_text)",
+                        "    if not m:",
+                        "        continue",
+                        "    bm = re.search(r'DevicePciBusId\\s*=\\s*\"([^\"]+)\"', m.group(1))",
+                        "    if not bm:",
+                        "        continue",
+                        "    parts = bm.group(1).split(':')",
+                        "    if len(parts) == 3:",
+                        "        bus = int(parts[1], 16)",
+                        "        dev, func = (int(x, 16) for x in parts[2].split('.'))",
+                        "        target_bdfs.append((bus << 8) | (dev << 3) | func)",
+                        "out = subprocess.check_output([rocminfo_bin], text=True, errors='ignore')",
+                        "gpu_bdfs = []",
+                        "cur_vendor = ''",
+                        "cur_bdf = None",
+                        "for line in out.splitlines():",
+                        "    if line.startswith('Agent '):",
+                        "        if cur_vendor == 'AMD' and cur_bdf is not None:",
+                        "            gpu_bdfs.append(cur_bdf)",
+                        "        cur_vendor = ''",
+                        "        cur_bdf = None",
+                        "    elif 'Vendor Name:' in line:",
+                        "        cur_vendor = line.split(':', 1)[1].strip()",
+                        "    elif 'BDFID:' in line:",
+                        "        try:",
+                        "            cur_bdf = int(line.split(':', 1)[1].strip())",
+                        "        except ValueError:",
+                        "            pass",
+                        "if cur_vendor == 'AMD' and cur_bdf is not None:",
+                        "    gpu_bdfs.append(cur_bdf)",
+                        "idxs = [str(gpu_bdfs.index(b)) for b in target_bdfs if b in gpu_bdfs]",
+                        "print(','.join(idxs))",
+                        "PYEOF",
+                        "  )",
+                        '  if [ -n "${ROCM_IDX}" ]; then',
+                        '    export HIP_VISIBLE_DEVICES="${ROCM_IDX}"',
+                        '    export ROCR_VISIBLE_DEVICES="${ROCM_IDX}"',
+                        "  fi",
+                        "fi",
+                    ]
                 script_content = "\n".join(
                     [
                         "#!/usr/bin/env bash",
@@ -125,8 +201,15 @@ def submit_benchmark_jobs(
                         'echo "Host: $(hostname)"',
                         'echo "Date: $(date -Iseconds)"',
                         f'echo "Commit: {commit_info.full_sha}"',
+                        f'echo "Backend: {backend_cfg.name} ({backend_cfg.kind})"',
                         f'echo "Model: {model_path}"',
+                        *rocm_setup,
                         'echo "CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-unset}"',
+                        'echo "ROCR_VISIBLE_DEVICES: ${ROCR_VISIBLE_DEVICES:-unset}"',
+                        'echo "HIP_VISIBLE_DEVICES: ${HIP_VISIBLE_DEVICES:-unset}"',
+                        f'if [ -d "{lib_dir}" ]; then',
+                        f'  export LD_LIBRARY_PATH="{lib_dir}:${{LD_LIBRARY_PATH:-}}"',
+                        "fi",
                         "if command -v nvidia-smi >/dev/null 2>&1; then",
                         "  nvidia-smi -L || true",
                         "fi",
@@ -144,10 +227,12 @@ def submit_benchmark_jobs(
                         job_index=idx,
                         commit_sha=commit_info.full_sha,
                         short_sha=commit_info.short_sha,
+                        backend=backend_cfg.name,
                         llama_bench_bin=str(llama_bench_bin),
                         model_path=str(model_path),
                         model_name=model_path.name,
                         gpu_filter=gpu_filter,
+                        require_gpus=req_gpus,
                         bench_args=base_bench_args,
                         wrapper_script=wrapper_rel,
                         result_file=result_file,
@@ -172,19 +257,21 @@ def submit_benchmark_jobs(
 
     submit_lines.extend(
         [
+            "",
             "executable = $(wrapper_script)",
             "transfer_input_files = $(llama_bench_bin)",
             "transfer_output_files = $(result_file)",
             'transfer_output_remaps = "$(result_file) = results/$(result_file)"',
             '+HTLlamaCommit = "$(commit_sha)"',
+            '+HTLlamaBackend = "$(backend)"',
             "require_gpus = $(gpu_req)",
-            "queue wrapper_script, llama_bench_bin, result_file, commit_sha, gpu_req from (",
+            "queue wrapper_script, llama_bench_bin, result_file, commit_sha, backend, gpu_req from (",
         ]
     )
     for spec in job_specs:
-        gpu_req = _format_require_gpus(spec.gpu_filter) if spec.gpu_filter else "true"
         submit_lines.append(
-            f"    {spec.wrapper_script}, {spec.llama_bench_bin}, {spec.result_file}, {spec.commit_sha}, {gpu_req}"
+            f"    {spec.wrapper_script}, {spec.llama_bench_bin}, {spec.result_file}, "
+            f"{spec.commit_sha}, {spec.backend}, {spec.require_gpus}"
         )
     submit_lines.append(")")
     submit_lines.append("")
@@ -212,16 +299,24 @@ def submit_benchmark_jobs(
         if match:
             cluster_id = int(match.group(1))
 
+    unique_commits: list[dict[str, str]] = []
+    seen_shas: set[str] = set()
+    for c, _, _ in targets:
+        if c.full_sha not in seen_shas:
+            seen_shas.add(c.full_sha)
+            unique_commits.append(asdict(c))
+
     meta: dict[str, object] = {
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "commits": [asdict(c) for c, _ in targets],
+        "commits": unique_commits,
+        "backends": sorted({b.name for _, b, _ in targets}),
         "cluster_id": cluster_id,
         "submit_file": str(submit_file),
         "jobs": [asdict(j) for j in job_specs],
     }
-    if len(targets) == 2:
-        meta["baseline_commit"] = targets[0][0].full_sha
-        meta["compare_commit"] = targets[1][0].full_sha
+    if len(unique_commits) == 2:
+        meta["baseline_commit"] = unique_commits[0]["full_sha"]
+        meta["compare_commit"] = unique_commits[1]["full_sha"]
 
     (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     return cluster_id, submit_file
@@ -336,10 +431,10 @@ def summarize_results(
         return 1
 
     print(f"\nBenchmark results for {run_dir}:")
-    header = f"{'File':<38} {'Model':<22} {'GPU':<24} {'Test':<10} {'tok/s':>10} {'±stddev':>9}"
+    header = f"{'File':<42} {'Model':<18} {'GPU':<24} {'Test':<10} {'tok/s':>10} {'±stddev':>9}"
     print(header)
     print("-" * len(header))
     for fname, model, gpu, n_prompt, n_gen, avg_ts, stddev_ts in rows:
         test_name = f"pp{n_prompt}" if n_gen == 0 else (f"tg{n_gen}" if n_prompt == 0 else f"pp{n_prompt}+tg{n_gen}")
-        print(f"{fname[:38]:<38} {model[:22]:<22} {gpu[:24]:<24} {test_name:<10} {avg_ts:10.2f} {stddev_ts:9.2f}")
+        print(f"{fname[:42]:<42} {model[:18]:<18} {gpu[:24]:<24} {test_name:<10} {avg_ts:10.2f} {stddev_ts:9.2f}")
     return 0
