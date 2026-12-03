@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "htllama"
+version = "0.1.0"
+description = "Checkout, CUDA-compile, and benchmark llama.cpp commits via HTCondor and llama-bench"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+htllama = "htllama.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["htllama*"]
