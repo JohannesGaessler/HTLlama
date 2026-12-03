@@ -172,6 +172,7 @@ def _run_commits(
         extra_bench_args=args.extra_bench_args,
         check_models=not args.no_check_model,
         dry_run=args.dry_run,
+        auto_pin_gpus=(len(commits) == 2 and not args.gpu_filters),
     )
     print(f"Run directory: {run_dir}")
     print(f"Submit file:   {submit_file}")

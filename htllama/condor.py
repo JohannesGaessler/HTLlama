@@ -24,6 +24,7 @@ class BenchJobSpec:
     model_name: str
     gpu_filter: str | None
     require_gpus: str
+    machine_req: str
     bench_args: list[str]
     wrapper_script: str
     result_file: str
@@ -94,6 +95,61 @@ def _combine_require_gpus(backend_req: str, gpu_filter: str | None) -> str:
     return f"({backend_req}) && ({user_req})"
 
 
+def _gpu_matches_backend(gpu: dict[str, object], backend_cfg: BackendConfig) -> bool:
+    if backend_cfg.kind == "rocm":
+        if "Rocm" not in gpu:
+            return False
+    elif backend_cfg.kind == "cuda":
+        if "NvidiaDriver" not in gpu:
+            return False
+    cap = gpu.get("Capability")
+    if isinstance(cap, (int, float)):
+        for op, val_str in re.findall(r"Capability\s*(>=|<=|>|<|==)\s*([0-9.]+)", backend_cfg.require_gpus):
+            val = float(val_str)
+            if op == ">=" and not (cap >= val):
+                return False
+            if op == "<=" and not (cap <= val):
+                return False
+            if op == ">" and not (cap > val):
+                return False
+            if op == "<" and not (cap < val):
+                return False
+            if op == "==" and not (cap == val):
+                return False
+    return True
+
+
+def discover_backend_gpus(condor_dir: str, backend_cfg: BackendConfig) -> list[tuple[str, str]]:
+    env = condor_env(condor_dir)
+    res = subprocess.run(
+        ["condor_status", "-json"],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        ads = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return []
+
+    found: set[tuple[str, str]] = set()
+    for ad in ads:
+        machine = ad.get("Machine")
+        if not isinstance(machine, str):
+            continue
+        for key, val in ad.items():
+            if not key.startswith("GPUs_GPU") or not isinstance(val, dict):
+                continue
+            dev_name = val.get("DeviceName")
+            if not isinstance(dev_name, str):
+                continue
+            if _gpu_matches_backend(val, backend_cfg):
+                found.add((machine, dev_name))
+    return sorted(found)
+
+
 def submit_benchmark_jobs(
     run_dir: Path,
     targets: list[tuple[CommitInfo, BackendConfig, Path]],
@@ -104,20 +160,35 @@ def submit_benchmark_jobs(
     extra_bench_args: list[str] | None = None,
     check_models: bool = True,
     dry_run: bool = False,
+    auto_pin_gpus: bool = False,
 ) -> tuple[int | None, Path]:
-    filters = gpu_filters if gpu_filters else ([condor_cfg.gpu_filter] if condor_cfg.gpu_filter else [None])
     base_bench_args = build_bench_args(bench_cfg, extra_bench_args)
+    discovered_cache: dict[str, list[tuple[str, str]]] = {}
 
     job_specs: list[BenchJobSpec] = []
     idx = 0
     for commit_info, backend_cfg, llama_bench_bin in targets:
+        if gpu_filters:
+            slot_targets: list[tuple[str | None, str | None]] = [(None, g) for g in gpu_filters]
+        elif condor_cfg.gpu_filter:
+            slot_targets = [(None, condor_cfg.gpu_filter)]
+        elif auto_pin_gpus:
+            if backend_cfg.name not in discovered_cache:
+                discovered_cache[backend_cfg.name] = discover_backend_gpus(
+                    condor_cfg.condor_dir, backend_cfg
+                )
+            pairs = discovered_cache[backend_cfg.name]
+            slot_targets = [(m, f'DeviceName == "{d}"') for m, d in pairs] if pairs else [(None, None)]
+        else:
+            slot_targets = [(None, None)]
+
         for model in models:
             model_path = resolve_model_path(model, bench_cfg.models_dir)
             if check_models and not model_path.exists():
                 raise FileNotFoundError(
                     f"Model not found locally: {model_path} (pass --no-check-model if it only exists on execution nodes)"
                 )
-            for gpu_filter in filters:
+            for machine, gpu_filter in slot_targets:
                 safe_model = _sanitize_name(model_path.stem)
                 safe_gpu = _sanitize_name(gpu_filter) if gpu_filter else "anygpu"
                 result_file = (
@@ -126,6 +197,7 @@ def submit_benchmark_jobs(
                 wrapper_rel = f"jobs/run_{idx:02d}.sh"
                 wrapper_abs = run_dir / wrapper_rel
                 req_gpus = _combine_require_gpus(backend_cfg.require_gpus, gpu_filter)
+                machine_req = machine if machine else "*"
 
                 cmd_str = " ".join(
                     shlex.quote(x)
@@ -233,6 +305,7 @@ def submit_benchmark_jobs(
                         model_name=model_path.name,
                         gpu_filter=gpu_filter,
                         require_gpus=req_gpus,
+                        machine_req=machine_req,
                         bench_args=base_bench_args,
                         wrapper_script=wrapper_rel,
                         result_file=result_file,
@@ -264,14 +337,15 @@ def submit_benchmark_jobs(
             'transfer_output_remaps = "$(result_file) = results/$(result_file)"',
             '+HTLlamaCommit = "$(commit_sha)"',
             '+HTLlamaBackend = "$(backend)"',
+            'requirements = ("$(machine)" == "*") || (TARGET.Machine == "$(machine)")',
             "require_gpus = $(gpu_req)",
-            "queue wrapper_script, llama_bench_bin, result_file, commit_sha, backend, gpu_req from (",
+            "queue wrapper_script, llama_bench_bin, result_file, commit_sha, backend, machine, gpu_req from (",
         ]
     )
     for spec in job_specs:
         submit_lines.append(
             f"    {spec.wrapper_script}, {spec.llama_bench_bin}, {spec.result_file}, "
-            f"{spec.commit_sha}, {spec.backend}, {spec.require_gpus}"
+            f"{spec.commit_sha}, {spec.backend}, {spec.machine_req}, {spec.require_gpus}"
         )
     submit_lines.append(")")
     submit_lines.append("")
