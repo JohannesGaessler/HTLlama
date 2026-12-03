@@ -188,7 +188,7 @@ def submit_benchmark_jobs(
                         "PYEOF",
                         "  )",
                         '  if [ -n "${ROCM_IDX}" ]; then',
-                        '    export HIP_VISIBLE_DEVICES="${ROCM_IDX}"',
+                        '    unset HIP_VISIBLE_DEVICES',
                         '    export ROCR_VISIBLE_DEVICES="${ROCM_IDX}"',
                         "  fi",
                         "fi",
