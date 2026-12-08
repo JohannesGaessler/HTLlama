@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""htllama - Run and manage llama.cpp workloads on HTCondor GPUs."""
+"""htllama - List HTCondor GPUs and launch interactive or llama.cpp workloads."""
 
 import argparse
 import json
+import os
+import re
+import subprocess
 import sys
+import tempfile
 from typing import Any
 
 import htcondor2
@@ -68,7 +72,11 @@ def _format_gpu_record(
     gpu_ad: dict[str, Any],
     available: bool,
 ) -> dict[str, Any]:
-    backend = "ROCm" if "Rocm" in gpu_ad else ("CUDA" if "NvidiaDriver" in gpu_ad or "DriverVersion" in gpu_ad else "Unknown")
+    backend = (
+        "ROCm"
+        if "Rocm" in gpu_ad
+        else ("CUDA" if "NvidiaDriver" in gpu_ad or "DriverVersion" in gpu_ad else "Unknown")
+    )
     return {
         "machine": machine,
         "slot": slot,
@@ -135,10 +143,140 @@ def _print_table(gpus: list[dict[str, Any]]) -> None:
         print(fmt.format(*row))
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_memory_mb(spec: str) -> int:
+    """Parse a memory specification (e.g. '32768', '32G', '32GiB', '512M') into MiB."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([mgt]i?b?)?\s*", spec, re.IGNORECASE)
+    if not match:
+        raise ValueError(f"Invalid memory specification: {spec!r}")
+    value = float(match.group(1))
+    unit = (match.group(2) or "m").lower()
+    if unit.startswith("m"):
+        mb = int(value)
+    elif unit.startswith("g"):
+        mb = int(value * 1024)
+    elif unit.startswith("t"):
+        mb = int(value * 1024 * 1024)
+    else:
+        raise ValueError(f"Unsupported memory unit in {spec!r}")
+    if mb <= 0:
+        raise ValueError("Memory must be greater than 0")
+    return mb
+
+
+def _classad_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    try:
+        gpus = query_gpus(pool=args.pool, include_unavailable=args.all)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(gpus, indent=2))
+    else:
+        _print_table(gpus)
+    return 0
+
+
+def _cmd_shell(args: argparse.Namespace) -> int:
+    pattern = args.gpu
+    if args.cpus <= 0:
+        print("Error: --cpus must be a positive integer.", file=sys.stderr)
+        return 1
+    if args.gpus <= 0:
+        print("Error: --gpus must be a positive integer.", file=sys.stderr)
+        return 1
+
+    try:
+        avail_gpus = query_gpus(pool=args.pool, include_unavailable=False)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1
+
+    needle = pattern.lower()
+    matched = [g for g in avail_gpus if needle in g["name"].lower()]
+    if not matched:
+        try:
+            all_gpus = query_gpus(pool=args.pool, include_unavailable=True)
+            all_matched = [g for g in all_gpus if needle in g["name"].lower()]
+        except Exception:
+            all_matched = []
+        if all_matched:
+            print(
+                f"No available GPU matching {pattern!r} (found {len(all_matched)} claimed/unavailable).",
+                file=sys.stderr,
+            )
+        else:
+            print(f"No available GPU matching {pattern!r} found in HTCondor.", file=sys.stderr)
+        return 1
+
+    if args.memory is not None:
+        try:
+            request_memory_mb = _parse_memory_mb(args.memory)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    else:
+        vrams = [int(g["memory_mb"]) for g in matched if isinstance(g["memory_mb"], (int, float))]
+        if not vrams:
+            print(
+                f"Matched GPU(s) do not report VRAM size; please specify --memory.",
+                file=sys.stderr,
+            )
+            return 1
+        request_memory_mb = min(vrams) * args.gpus
+
+    regex_pattern = _classad_escape(re.escape(pattern))
+    submit_lines = [
+        f"request_gpus = {args.gpus}",
+        f'require_gpus = regexp("{regex_pattern}", DeviceName, "i")',
+        f"request_cpus = {args.cpus}",
+        f"request_memory = {request_memory_mb}",
+        "queue",
+    ]
+    submit_content = "\n".join(submit_lines) + "\n"
+
+    matched_names = ", ".join(sorted({g["name"] for g in matched}))
+    print(
+        f"Requesting interactive shell on {args.gpus}x [{matched_names}] "
+        f"({args.cpus} CPUs, {request_memory_mb} MiB RAM)...",
+        file=sys.stderr,
+    )
+
+    cmd = ["condor_submit", "-interactive"]
+    if args.pool:
+        cmd.extend(["-pool", args.pool])
+
+    if args.dry_run:
+        print("--- submit description ---")
+        print(submit_content, end="")
+        print("--- command ---")
+        print(" ".join(cmd) + " <submit_file>")
+        return 0
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".sub", prefix="htllama-shell-", delete=False
+        ) as tmp:
+            tmp.write(submit_content)
+            tmp_path = tmp.name
+
+        cmd.append(tmp_path)
+        result = subprocess.run(cmd)
+        return result.returncode
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="htllama",
-        description="List GPUs available in HTCondor (default) and manage llama.cpp jobs.",
+        description="List GPUs available in HTCondor (default) and launch interactive shells.",
     )
     parser.add_argument(
         "--pool",
@@ -154,19 +292,75 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Output GPU list as JSON.",
     )
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    list_parser = subparsers.add_parser(
+        "list",
+        help="List GPUs available in HTCondor (default command).",
+    )
+    list_parser.add_argument("--pool", help="HTCondor collector host.")
+    list_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Include unavailable/claimed GPUs.",
+    )
+    list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output GPU list as JSON.",
+    )
+
+    shell_parser = subparsers.add_parser(
+        "shell",
+        help="Submit an interactive HTCondor job requesting a matching GPU.",
+    )
+    shell_parser.add_argument(
+        "gpu",
+        help="Case-insensitive substring matched against GPU DeviceName.",
+    )
+    shell_parser.add_argument(
+        "-c",
+        "--cpus",
+        type=int,
+        default=4,
+        help="Number of CPU cores to request (default: 4).",
+    )
+    shell_parser.add_argument(
+        "-m",
+        "--memory",
+        "--ram",
+        dest="memory",
+        default=None,
+        help="RAM to request, e.g. 16384, 32G, 32GiB (default: matched GPU VRAM).",
+    )
+    shell_parser.add_argument(
+        "-g",
+        "--gpus",
+        type=int,
+        default=1,
+        help="Number of GPUs to request (default: 1).",
+    )
+    shell_parser.add_argument(
+        "--pool",
+        help="HTCondor collector host (defaults to configured pool).",
+    )
+    shell_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the generated submit file and command without submitting.",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
     args = parser.parse_args(argv)
 
-    try:
-        gpus = query_gpus(pool=args.pool, include_unavailable=args.all)
-    except Exception as exc:
-        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
-        return 1
-
-    if args.json:
-        print(json.dumps(gpus, indent=2))
-    else:
-        _print_table(gpus)
-    return 0
+    if args.command == "shell":
+        return _cmd_shell(args)
+    return _cmd_list(args)
 
 
 if __name__ == "__main__":
