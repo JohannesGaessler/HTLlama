@@ -241,6 +241,8 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         submit_lines.extend([
             "universe = docker",
             f"docker_image = {DOCKER_STACKS[args.stack]}",
+            "should_transfer_files = YES",
+            "when_to_transfer_output = ON_EXIT",
         ])
     submit_lines.extend([
         f"request_gpus = {args.gpus}",
