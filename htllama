@@ -242,7 +242,7 @@ def _cmd_shell(args: argparse.Namespace) -> int:
     matched_names = ", ".join(sorted({g["name"] for g in matched}))
     print(
         f"Requesting interactive shell on {args.gpus}x [{matched_names}] "
-        f"({args.cpus} CPUs, {request_memory_mb} MiB RAM)...",
+        f"(stack: {args.stack}, {args.cpus} CPUs, {request_memory_mb} MiB RAM)...",
         file=sys.stderr,
     )
 
@@ -340,6 +340,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Number of GPUs to request (default: 1).",
+    )
+    shell_parser.add_argument(
+        "-s",
+        "--stack",
+        choices=["host"],
+        default="host",
+        help="Execution stack/environment (default: host).",
     )
     shell_parser.add_argument(
         "--pool",

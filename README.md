@@ -29,5 +29,6 @@ Options:
 - `-c`, `--cpus <N>` — CPU cores to request (default: `4`)
 - `-m`, `--memory`, `--ram <size>` — RAM to request, e.g. `16384`, `32G`, `32GiB` (default: matched GPU VRAM)
 - `-g`, `--gpus <N>` — number of GPUs to request (default: `1`)
+- `-s`, `--stack <name>` — execution stack/environment (`host`, default: `host`)
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--dry-run` — print the generated submit description without submitting
