@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""htllama - Run and manage llama.cpp workloads on HTCondor GPUs."""
+
+import argparse
+import json
+import sys
+from typing import Any
+
+import htcondor2
+
+
+def _eval_gpu_ref(ad: Any, ref: Any) -> dict[str, Any] | None:
+    """Resolve an AvailableGPUs entry or GPUs_<id> reference against a slot ad."""
+    if hasattr(ref, "eval"):
+        val = ref.eval(ad)
+        if hasattr(val, "items"):
+            return dict(val)
+    if isinstance(ref, str) and ref in ad and hasattr(ad[ref], "items"):
+        return dict(ad[ref])
+    return None
+
+
+def _extract_gpus_from_ad(ad: Any, include_unavailable: bool = False) -> list[dict[str, Any]]:
+    """Extract GPU entries from a Startd ClassAd."""
+    gpus: list[dict[str, Any]] = []
+    machine = ad.get("Machine", "unknown")
+    slot = ad.get("Name", "unknown")
+    state = ad.get("State", "unknown")
+    activity = ad.get("Activity", "unknown")
+
+    avail_refs = ad.get("AvailableGPUs")
+    if avail_refs is not None and not include_unavailable:
+        for ref in avail_refs:
+            gpu_ad = _eval_gpu_ref(ad, ref)
+            if gpu_ad is None:
+                continue
+            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=True))
+        return gpus
+
+    # Fallback or --all: inspect GPUs_<id> nested ClassAds
+    avail_ids: set[str] = set()
+    if avail_refs is not None:
+        for ref in avail_refs:
+            gpu_ad = _eval_gpu_ref(ad, ref)
+            if gpu_ad and "Id" in gpu_ad:
+                avail_ids.add(str(gpu_ad["Id"]))
+
+    for key in sorted(ad.keys()):
+        if not key.startswith("GPUs_"):
+            continue
+        val = ad[key]
+        if not hasattr(val, "items"):
+            continue
+        gpu_ad = dict(val)
+        gpu_id = str(gpu_ad.get("Id", key.removeprefix("GPUs_")))
+        is_avail = gpu_id in avail_ids if avail_refs is not None else (ad.get("GPUs", 0) > 0)
+        if include_unavailable or is_avail:
+            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=is_avail))
+
+    return gpus
+
+
+def _format_gpu_record(
+    machine: str,
+    slot: str,
+    state: str,
+    activity: str,
+    gpu_ad: dict[str, Any],
+    available: bool,
+) -> dict[str, Any]:
+    backend = "ROCm" if "Rocm" in gpu_ad else ("CUDA" if "NvidiaDriver" in gpu_ad or "DriverVersion" in gpu_ad else "Unknown")
+    return {
+        "machine": machine,
+        "slot": slot,
+        "state": state,
+        "activity": activity,
+        "available": available,
+        "id": gpu_ad.get("Id", ""),
+        "name": gpu_ad.get("DeviceName", "Unknown"),
+        "memory_mb": gpu_ad.get("GlobalMemoryMb"),
+        "backend": backend,
+        "capability": gpu_ad.get("Capability"),
+        "pci_bus_id": gpu_ad.get("DevicePciBusId", ""),
+        "uuid": gpu_ad.get("DeviceUuid", ""),
+    }
+
+
+def query_gpus(pool: str | None = None, include_unavailable: bool = False) -> list[dict[str, Any]]:
+    """Query HTCondor collector for Startd ads with GPUs."""
+    collector = htcondor2.Collector(pool) if pool else htcondor2.Collector()
+    constraint = "TotalSlotGPUs > 0 || GPUs > 0" if include_unavailable else "GPUs > 0"
+    ads = collector.query(htcondor2.AdType.Startd, constraint=constraint)
+
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for ad in ads:
+        for gpu in _extract_gpus_from_ad(ad, include_unavailable=include_unavailable):
+            dedup_key = (gpu["machine"], gpu["slot"], gpu["id"])
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                results.append(gpu)
+
+    results.sort(key=lambda g: (g["machine"], g["slot"], g["id"]))
+    return results
+
+
+def _print_table(gpus: list[dict[str, Any]]) -> None:
+    if not gpus:
+        print("No available GPUs found in HTCondor.")
+        return
+
+    headers = ["MACHINE", "SLOT", "ID", "DEVICE", "VRAM", "BACKEND", "STATE"]
+    rows: list[list[str]] = []
+    for g in gpus:
+        mem_mb = g["memory_mb"]
+        vram = f"{mem_mb / 1024:.1f} GiB" if isinstance(mem_mb, (int, float)) else "-"
+        cap = g["capability"]
+        backend = f"{g['backend']} ({cap:g})" if isinstance(cap, (int, float)) else g["backend"]
+        state = f"{g['state']}/{g['activity']}"
+        rows.append([
+            str(g["machine"]),
+            str(g["slot"]),
+            str(g["id"]),
+            str(g["name"]),
+            vram,
+            backend,
+            state,
+        ])
+
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="htllama",
+        description="List GPUs available in HTCondor (default) and manage llama.cpp jobs.",
+    )
+    parser.add_argument(
+        "--pool",
+        help="HTCondor collector host (defaults to configured pool).",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Include unavailable/claimed GPUs in addition to available ones.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output GPU list as JSON.",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        gpus = query_gpus(pool=args.pool, include_unavailable=args.all)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(gpus, indent=2))
+    else:
+        _print_table(gpus)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
