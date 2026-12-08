@@ -12,6 +12,12 @@ from typing import Any
 
 import htcondor2
 
+DOCKER_STACKS: dict[str, str] = {
+    "cuda11": "nvidia/cuda:11.8.0-devel-ubuntu22.04",
+    "cuda12": "nvidia/cuda:12.6.3-devel-ubuntu24.04",
+}
+STACK_CHOICES = ["host", *DOCKER_STACKS.keys()]
+
 
 def _eval_gpu_ref(ad: Any, ref: Any) -> dict[str, Any] | None:
     """Resolve an AvailableGPUs entry or GPUs_<id> reference against a slot ad."""
@@ -230,13 +236,19 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         request_memory_mb = min(vrams) * args.gpus
 
     regex_pattern = _classad_escape(re.escape(pattern))
-    submit_lines = [
+    submit_lines = []
+    if args.stack != "host":
+        submit_lines.extend([
+            "universe = docker",
+            f"docker_image = {DOCKER_STACKS[args.stack]}",
+        ])
+    submit_lines.extend([
         f"request_gpus = {args.gpus}",
         f'require_gpus = regexp("{regex_pattern}", DeviceName, "i")',
         f"request_cpus = {args.cpus}",
         f"request_memory = {request_memory_mb}",
         "queue",
-    ]
+    ])
     submit_content = "\n".join(submit_lines) + "\n"
 
     matched_names = ", ".join(sorted({g["name"] for g in matched}))
@@ -344,7 +356,7 @@ def _build_parser() -> argparse.ArgumentParser:
     shell_parser.add_argument(
         "-s",
         "--stack",
-        choices=["host"],
+        choices=STACK_CHOICES,
         default="host",
         help="Execution stack/environment (default: host).",
     )
