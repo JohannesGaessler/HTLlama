@@ -39,13 +39,13 @@ Options:
 ./htllama build <commit>
 ```
 
-Checks out `<commit>` of `llama.cpp` (in the HTCondor scratch directory by default, or in a custom directory via `--dir`) and submits one HTCondor build job per stack and GPU architecture, saving `llama-bench` to `~/.local/share/htllama/builds/<commit-hash>/<stack>-<arch>/llama-bench` and waiting for completion.
+Checks out `<commit>` in the local `llama.cpp/` subdirectory (or a custom directory via `--dir`), transfers the source to HTCondor, and submits one build job per stack and GPU architecture, saving `llama-bench` to `~/.local/share/htllama/builds/<commit-hash>/<stack>-<arch>/llama-bench` and waiting for completion.
 
 Options:
 
 - `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `host`)
 - `-a`, `--arch <arch>` — GPU architecture to build, e.g. `cc89`, `cc120`, `gfx1151` (repeatable, default: auto-detected from GPUs in HTCondor)
-- `--dir`, `--repo <path>` — custom local directory for the `llama.cpp` checkout (default: clone in HTCondor scratch)
+- `--dir`, `--repo <path>` — local directory for the `llama.cpp` checkout (default: `./llama.cpp`)
 - `--repo-url <url>` — git repository URL (default: `https://github.com/ggml-org/llama.cpp.git`)
 - `-o`, `--output <dir>` — base output directory (default: `~/.local/share/htllama/builds`)
 - `-c`, `--cpus <N>` — CPU cores to request per build job (default: `16`)
@@ -54,6 +54,7 @@ Options:
 - `--cmake-args <args>` — additional CMake configure arguments
 - `--pool <host>` — submit to a specific HTCondor collector
 - `--no-wait`, `--detach` — submit jobs and exit without waiting
+- `-f`, `--force`, `--rebuild` — rebuild even if a cached `llama-bench` binary already exists
 - `--dry-run` — print generated submit descriptions and build scripts without submitting
 
 ### Run `llama-bench` across HTCondor GPUs
@@ -76,6 +77,7 @@ Options:
 - `-ngl`, `--n-gpu-layers <N>` — `-ngl` passed to `llama-bench`
 - `--bench-args <args>` — additional `llama-bench` arguments
 - `-o`, `--output <dir>` — base output directory (default: `~/.local/share/htllama/bench`)
+- `-f`, `--force`, `--rerun` — re-run benchmarks even if cached `bench.json` results already exist
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--no-wait`, `--detach` — submit jobs and exit without waiting
 - `--dry-run` — print generated submit descriptions and scripts without submitting
