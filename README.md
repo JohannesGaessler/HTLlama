@@ -32,3 +32,26 @@ Options:
 - `-s`, `--stack <name>` — execution stack/environment (`host`, `cuda11`, `cuda12`; default: `host`)
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--dry-run` — print the generated submit description without submitting
+
+### Build `llama-bench` for a `llama.cpp` commit
+
+```bash
+./htllama build <commit>
+```
+
+Checks out `<commit>` of `llama.cpp` (in the HTCondor scratch directory by default, or in a custom directory via `--dir`) and submits one HTCondor build job per stack and GPU architecture, saving `llama-bench` to `~/.local/share/htllama/builds/<commit-hash>/<stack>-<arch>/llama-bench` and waiting for completion.
+
+Options:
+
+- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `host`)
+- `-a`, `--arch <arch>` — GPU architecture to build, e.g. `cc89`, `cc120`, `gfx1151` (repeatable, default: auto-detected from GPUs in HTCondor)
+- `--dir`, `--repo <path>` — custom local directory for the `llama.cpp` checkout (default: clone in HTCondor scratch)
+- `--repo-url <url>` — git repository URL (default: `https://github.com/ggml-org/llama.cpp.git`)
+- `-o`, `--output <dir>` — base output directory (default: `~/.local/share/htllama/builds`)
+- `-c`, `--cpus <N>` — CPU cores to request per build job (default: `16`)
+- `-m`, `--memory`, `--ram <size>` — RAM to request per build job (default: `16G`)
+- `--ccache-dir <dir>` — `ccache` directory for host builds (default: `/local/shared/.cache/ccache`)
+- `--cmake-args <args>` — additional CMake configure arguments
+- `--pool <host>` — submit to a specific HTCondor collector
+- `--no-wait`, `--detach` — submit jobs and exit without waiting
+- `--dry-run` — print generated submit descriptions and build scripts without submitting
