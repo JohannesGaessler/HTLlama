@@ -55,3 +55,27 @@ Options:
 - `--pool <host>` — submit to a specific HTCondor collector
 - `--no-wait`, `--detach` — submit jobs and exit without waiting
 - `--dry-run` — print generated submit descriptions and build scripts without submitting
+
+### Run `llama-bench` across HTCondor GPUs
+
+```bash
+./htllama bench <commit>
+```
+
+Resolves `<commit>` to its full hash, builds any missing `llama-bench` binaries for the target stacks/GPUs, schedules one HTCondor GPU job per matching GPU model running `llama-bench -o json`, collects the JSON results into `~/.local/share/htllama/bench/<commit-hash>/`, and prints a summary table.
+
+Options:
+
+- `-m`, `--model <path>` — GGUF model path passed to `llama-bench` (repeatable; default: `/local/shared/llama_3-8b-q4_0.gguf`)
+- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `host`)
+- `-g`, `--gpu <substr>` — case-insensitive GPU `DeviceName` filter (repeatable; default: all GPU models)
+- `-a`, `--arch <arch>` — GPU architecture filter/override (repeatable)
+- `--gpus <N>` — GPUs to request per job (default: `1`)
+- `-c`, `--cpus <N>` — CPU cores per job (default: `4`)
+- `--memory`, `--ram <size>` — RAM per job (default: matched GPU VRAM)
+- `-ngl`, `--n-gpu-layers <N>` — `-ngl` passed to `llama-bench`
+- `--bench-args <args>` — additional `llama-bench` arguments
+- `-o`, `--output <dir>` — base output directory (default: `~/.local/share/htllama/bench`)
+- `--pool <host>` — query/submit to a specific HTCondor collector
+- `--no-wait`, `--detach` — submit jobs and exit without waiting
+- `--dry-run` — print generated submit descriptions and scripts without submitting

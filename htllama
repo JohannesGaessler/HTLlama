@@ -22,6 +22,8 @@ STACK_CHOICES = ["host", *DOCKER_STACKS.keys()]
 DEFAULT_BUILD_STACKS = ["host"]
 DEFAULT_REPO_URL = "https://github.com/ggml-org/llama.cpp.git"
 DEFAULT_BUILDS_DIR = os.path.join("~", ".local", "share", "htllama", "builds")
+DEFAULT_BENCH_DIR = os.path.join("~", ".local", "share", "htllama", "bench")
+DEFAULT_BENCH_MODEL = "/local/shared/llama_3-8b-q4_0.gguf"
 DEFAULT_CACHE_DIR = os.path.join("~", ".cache", "htllama")
 DEFAULT_CCACHE_DIR = "/local/shared/.cache/ccache"
 ROCM_CAPABILITY_MAP: dict[str, str] = {
@@ -468,6 +470,8 @@ def _generate_build_script(
     else:
         lines.extend([
             f"export CCACHE_DIR={q_ccache_dir}",
+            'export CCACHE_BASEDIR="$(pwd)"',
+            "export CCACHE_NOHASHDIR=1",
             'mkdir -p "$CCACHE_DIR" || true',
             '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
             '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
@@ -504,7 +508,7 @@ def _generate_build_script(
 
     lines.extend([
         "",
-        'CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF)',
+        'CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF)',
     ])
 
     if backend == "CUDA":
@@ -551,107 +555,75 @@ def _job_exit_code_from_log(log_path: str) -> int | None:
     return None
 
 
-def _cmd_build(args: argparse.Namespace) -> int:
-    if args.cpus <= 0:
-        print("Error: --cpus must be a positive integer.", file=sys.stderr)
-        return 1
-
-    try:
-        request_memory_mb = _parse_memory_mb(args.memory)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        safe_commit = _sanitize_ref(args.commit)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    stacks = list(dict.fromkeys(args.stack or DEFAULT_BUILD_STACKS))
-    output_base = os.path.abspath(os.path.expanduser(args.output))
-    cache_dir = os.path.abspath(os.path.expanduser(DEFAULT_CACHE_DIR))
-    has_docker_stack = any(s in DOCKER_STACKS for s in stacks)
-    cmake_archive_path = os.path.join(cache_dir, CMAKE_ARCHIVE_NAME) if has_docker_stack else None
-
-    if args.arch:
-        try:
-            all_targets = list(dict.fromkeys(_parse_arch_spec(a) for a in args.arch))
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-    else:
-        try:
-            all_targets = _detect_condor_gpu_targets(pool=args.pool)
-        except Exception as exc:
-            print(f"Error querying HTCondor GPU architectures: {exc}", file=sys.stderr)
-            return 1
-        if not all_targets:
-            print("Error: no GPU architectures found in HTCondor; specify --arch.", file=sys.stderr)
-            return 1
-
-    repo_dir: str | None = None
-    local_repo_basename: str | None = None
-    source_archive_path: str | None = None
-    source_archive_basename: str | None = None
-    if args.dir is not None:
-        repo_dir = os.path.abspath(os.path.expanduser(args.dir))
+def _resolve_commit_and_prepare_repo(
+    commit: str,
+    repo_url: str,
+    dir_arg: str | None,
+    dry_run: bool,
+) -> tuple[str, str | None, str | None]:
+    """Resolve commit to a 40-char hash and optionally check out a local repo directory."""
+    if dir_arg is not None:
+        repo_dir = os.path.abspath(os.path.expanduser(dir_arg))
         local_repo_basename = os.path.basename(repo_dir)
-        if not args.dry_run:
-            try:
-                _checkout_local_repo(repo_dir, args.commit, args.repo_url)
-                commit_hash = subprocess.run(
-                    ["git", "-C", repo_dir, "rev-parse", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                ).stdout.strip().lower()
-            except Exception as exc:
-                print(f"Error preparing repository in {repo_dir}: {exc}", file=sys.stderr)
-                return 1
+        if not dry_run:
+            _checkout_local_repo(repo_dir, commit, repo_url)
+            commit_hash = subprocess.run(
+                ["git", "-C", repo_dir, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip().lower()
         else:
             try:
-                commit_hash = _resolve_remote_commit_hash(args.commit, args.repo_url)
+                commit_hash = _resolve_remote_commit_hash(commit, repo_url)
             except Exception:
-                commit_hash = _sanitize_ref(args.commit)
-    else:
-        try:
-            commit_hash = _resolve_remote_commit_hash(args.commit, args.repo_url)
-        except Exception as exc:
-            print(f"Error resolving commit {args.commit!r}: {exc}", file=sys.stderr)
-            return 1
+                commit_hash = _sanitize_ref(commit)
+        return commit_hash, repo_dir, local_repo_basename
 
+    commit_hash = _resolve_remote_commit_hash(commit, repo_url)
+    return commit_hash, None, None
+
+
+def _run_build_targets(
+    commit_hash: str,
+    build_targets: list[tuple[str, str, str]],
+    output_base: str,
+    cpus: int,
+    request_memory_mb: int,
+    repo_url: str,
+    repo_dir: str | None,
+    local_repo_basename: str | None,
+    ccache_dir: str,
+    cmake_args: str | None,
+    pool: str | None,
+    no_wait: bool,
+    dry_run: bool,
+) -> int:
+    """Generate, submit, and optionally wait for HTCondor build jobs."""
+    cache_dir = os.path.abspath(os.path.expanduser(DEFAULT_CACHE_DIR))
+    has_docker_stack = any(stack in DOCKER_STACKS for stack, _, _ in build_targets)
+    cmake_archive_path = os.path.join(cache_dir, CMAKE_ARCHIVE_NAME) if has_docker_stack else None
+
+    source_archive_path: str | None = None
+    source_archive_basename: str | None = None
     if repo_dir is None and has_docker_stack:
-        archive_base = args.repo_url.removesuffix(".git").rstrip("/")
+        archive_base = repo_url.removesuffix(".git").rstrip("/")
         archive_url = f"{archive_base}/archive/{commit_hash}.tar.gz"
         source_archive_basename = f"llama.cpp-{commit_hash}.tar.gz"
         source_archive_path = os.path.join(cache_dir, source_archive_basename)
-        if not args.dry_run:
+        if not dry_run:
             try:
                 _ensure_cached_file(archive_url, source_archive_path, refresh=False)
             except Exception as exc:
                 print(f"Error downloading source archive {archive_url}: {exc}", file=sys.stderr)
                 return 1
 
-    if cmake_archive_path is not None and not args.dry_run:
+    if cmake_archive_path is not None and not dry_run:
         try:
             _ensure_cached_file(CMAKE_URL, cmake_archive_path, refresh=False)
         except Exception as exc:
             print(f"Error downloading CMake archive {CMAKE_URL}: {exc}", file=sys.stderr)
             return 1
-
-    build_targets: list[tuple[str, str, str]] = []
-    for stack in stacks:
-        for backend, arch in all_targets:
-            if stack in DOCKER_STACKS and backend != "CUDA":
-                continue
-            if stack == "cuda11" and not args.arch and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
-                continue
-            build_targets.append((stack, backend, arch))
-
-    if not build_targets:
-        print("Error: no matching stack/architecture build targets.", file=sys.stderr)
-        return 1
 
     jobs: list[dict[str, str]] = []
     for stack, backend, arch in build_targets:
@@ -671,12 +643,12 @@ def _cmd_build(args: argparse.Namespace) -> int:
             stack=stack,
             backend=backend,
             arch=arch,
-            cpus=args.cpus,
-            repo_url=args.repo_url,
+            cpus=cpus,
+            repo_url=repo_url,
             local_repo_basename=local_repo_basename,
             source_archive_basename=stack_src_archive,
-            ccache_dir=args.ccache_dir,
-            extra_cmake_args=args.cmake_args,
+            ccache_dir=ccache_dir,
+            extra_cmake_args=cmake_args,
         )
 
         input_files: list[str] = []
@@ -706,14 +678,14 @@ def _cmd_build(args: argparse.Namespace) -> int:
             f"output = {out_path}",
             f"error = {err_path}",
             f"log = {log_path}",
-            f"request_cpus = {args.cpus}",
+            f"request_cpus = {cpus}",
             f"request_memory = {request_memory_mb}",
             "request_disk = 10G",
             "queue",
         ])
         submit_content = "\n".join(submit_lines) + "\n"
 
-        if args.dry_run:
+        if dry_run:
             print(f"=== [{target_name}] submit description ({submit_path}) ===")
             print(submit_content, end="")
             print(f"=== [{target_name}] build script ({script_path}) ===")
@@ -733,13 +705,13 @@ def _cmd_build(args: argparse.Namespace) -> int:
             f.write(submit_content)
 
         cmd = ["condor_submit"]
-        if args.pool:
-            cmd.extend(["-pool", args.pool])
+        if pool:
+            cmd.extend(["-pool", pool])
         cmd.append(submit_path)
 
         print(
             f"Submitting build job for {commit_hash[:12]} on {target_name!r} "
-            f"({backend} {arch}, {args.cpus} CPUs, {request_memory_mb} MiB RAM)...",
+            f"({backend} {arch}, {cpus} CPUs, {request_memory_mb} MiB RAM)...",
             file=sys.stderr,
         )
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -761,10 +733,10 @@ def _cmd_build(args: argparse.Namespace) -> int:
             "err_path": err_path,
         })
 
-    if args.dry_run:
+    if dry_run:
         return 0
 
-    if args.no_wait:
+    if no_wait:
         for job in jobs:
             print(f"[{job['stack']}] output -> {job['dest_binary']} (log: {job['log_path']})")
         return 0
@@ -797,6 +769,428 @@ def _cmd_build(args: argparse.Namespace) -> int:
             )
         else:
             print(f"[{job['stack']}] OK -> {job['dest_binary']}")
+
+    return 1 if failed else 0
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    if args.cpus <= 0:
+        print("Error: --cpus must be a positive integer.", file=sys.stderr)
+        return 1
+
+    try:
+        request_memory_mb = _parse_memory_mb(args.memory)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    stacks = list(dict.fromkeys(args.stack or DEFAULT_BUILD_STACKS))
+    output_base = os.path.abspath(os.path.expanduser(args.output))
+
+    if args.arch:
+        try:
+            all_targets = list(dict.fromkeys(_parse_arch_spec(a) for a in args.arch))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    else:
+        try:
+            all_targets = _detect_condor_gpu_targets(pool=args.pool)
+        except Exception as exc:
+            print(f"Error querying HTCondor GPU architectures: {exc}", file=sys.stderr)
+            return 1
+        if not all_targets:
+            print("Error: no GPU architectures found in HTCondor; specify --arch.", file=sys.stderr)
+            return 1
+
+    try:
+        commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            args.commit, args.repo_url, args.dir, args.dry_run
+        )
+    except Exception as exc:
+        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
+        return 1
+
+    build_targets: list[tuple[str, str, str]] = []
+    for stack in stacks:
+        for backend, arch in all_targets:
+            if stack in DOCKER_STACKS and backend != "CUDA":
+                continue
+            if stack == "cuda11" and not args.arch and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
+                continue
+            build_targets.append((stack, backend, arch))
+
+    if not build_targets:
+        print("Error: no matching stack/architecture build targets.", file=sys.stderr)
+        return 1
+
+    return _run_build_targets(
+        commit_hash=commit_hash,
+        build_targets=build_targets,
+        output_base=output_base,
+        cpus=args.cpus,
+        request_memory_mb=request_memory_mb,
+        repo_url=args.repo_url,
+        repo_dir=repo_dir,
+        local_repo_basename=local_repo_basename,
+        ccache_dir=args.ccache_dir,
+        cmake_args=args.cmake_args,
+        pool=args.pool,
+        no_wait=args.no_wait,
+        dry_run=args.dry_run,
+    )
+
+
+def _gpu_arch_for_record(gpu: dict[str, Any]) -> str | None:
+    backend = gpu.get("backend")
+    cap = gpu.get("capability")
+    if not isinstance(cap, (int, float)):
+        return None
+    if backend == "CUDA":
+        return f"cc{int(round(float(cap) * 10))}"
+    if backend == "ROCm":
+        cap_key = f"{float(cap):.1f}"
+        return ROCM_CAPABILITY_MAP.get(cap_key, f"gfx{int(round(float(cap) * 100))}")
+    return None
+
+
+def _print_bench_summary(results: list[dict[str, Any]]) -> None:
+    if not results:
+        print("No benchmark results collected.")
+        return
+
+    headers = ["STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"]
+    rows: list[list[str]] = []
+    for entry in results:
+        stack = entry["stack"]
+        arch = entry["arch"]
+        gpu_name = entry["gpu_name"]
+        for row in entry["rows"]:
+            model = row.get("model_type") or os.path.basename(row.get("model_filename", "-"))
+            n_prompt = int(row.get("n_prompt", 0) or 0)
+            n_gen = int(row.get("n_gen", 0) or 0)
+            if n_prompt > 0 and n_gen == 0:
+                test_name = f"pp{n_prompt}"
+            elif n_gen > 0 and n_prompt == 0:
+                test_name = f"tg{n_gen}"
+            else:
+                test_name = f"pp{n_prompt}/tg{n_gen}"
+            avg_ts = row.get("avg_ts")
+            stddev_ts = row.get("stddev_ts")
+            if isinstance(avg_ts, (int, float)):
+                if isinstance(stddev_ts, (int, float)) and stddev_ts > 0:
+                    ts_str = f"{avg_ts:.2f} ± {stddev_ts:.2f}"
+                else:
+                    ts_str = f"{avg_ts:.2f}"
+            else:
+                ts_str = "-"
+            rows.append([stack, arch, gpu_name, str(model), test_name, ts_str])
+
+    if not rows:
+        print("Benchmark JSON files contained no test rows.")
+        return
+
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    if args.cpus <= 0:
+        print("Error: --cpus must be a positive integer.", file=sys.stderr)
+        return 1
+    if args.gpus <= 0:
+        print("Error: --gpus must be a positive integer.", file=sys.stderr)
+        return 1
+    if args.build_cpus <= 0:
+        print("Error: --build-cpus must be a positive integer.", file=sys.stderr)
+        return 1
+
+    try:
+        build_memory_mb = _parse_memory_mb(args.build_memory)
+        bench_memory_override = _parse_memory_mb(args.memory) if args.memory is not None else None
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    stacks = list(dict.fromkeys(args.stack or DEFAULT_BUILD_STACKS))
+    builds_base = os.path.abspath(os.path.expanduser(args.builds_dir))
+    bench_base = os.path.abspath(os.path.expanduser(args.output))
+
+    arch_filter: set[tuple[str, str]] | None = None
+    if args.arch:
+        try:
+            arch_filter = set(_parse_arch_spec(a) for a in args.arch)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        all_gpus = query_gpus(pool=args.pool, include_unavailable=True)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1
+
+    if args.gpu:
+        needles = [p.lower() for p in args.gpu]
+        all_gpus = [g for g in all_gpus if any(n in g["name"].lower() for n in needles)]
+
+    unique_gpus: list[dict[str, Any]] = []
+    seen_gpu_keys: set[tuple[str, str, str]] = set()
+    for g in all_gpus:
+        arch = _gpu_arch_for_record(g)
+        if arch is None:
+            continue
+        if arch_filter is not None and (g["backend"], arch) not in arch_filter:
+            continue
+        key = (g["name"], g["backend"], arch)
+        if key not in seen_gpu_keys:
+            seen_gpu_keys.add(key)
+            unique_gpus.append({**g, "arch": arch})
+
+    if not unique_gpus:
+        print("Error: no matching GPUs found in HTCondor.", file=sys.stderr)
+        return 1
+
+    try:
+        commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            args.commit, args.repo_url, args.dir, args.dry_run
+        )
+    except Exception as exc:
+        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
+        return 1
+
+    bench_pairs: list[tuple[str, dict[str, Any]]] = []
+    needed_builds: dict[tuple[str, str, str], str] = {}
+    for stack in stacks:
+        for gpu in unique_gpus:
+            backend = gpu["backend"]
+            arch = gpu["arch"]
+            if stack in DOCKER_STACKS and backend != "CUDA":
+                continue
+            if stack == "cuda11" and arch_filter is None and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
+                continue
+            bench_pairs.append((stack, gpu))
+            binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
+            if not os.path.isfile(binary_path):
+                needed_builds[(stack, backend, arch)] = binary_path
+
+    if not bench_pairs:
+        print("Error: no matching stack/GPU pairs to benchmark.", file=sys.stderr)
+        return 1
+
+    if needed_builds:
+        missing_names = ", ".join(f"{s}-{a}" for s, _, a in needed_builds)
+        print(f"Missing llama-bench binaries for {commit_hash[:12]}: {missing_names}", file=sys.stderr)
+        build_rc = _run_build_targets(
+            commit_hash=commit_hash,
+            build_targets=list(needed_builds.keys()),
+            output_base=builds_base,
+            cpus=args.build_cpus,
+            request_memory_mb=build_memory_mb,
+            repo_url=args.repo_url,
+            repo_dir=repo_dir,
+            local_repo_basename=local_repo_basename,
+            ccache_dir=args.ccache_dir,
+            cmake_args=args.cmake_args,
+            pool=args.pool,
+            no_wait=False,
+            dry_run=args.dry_run,
+        )
+        if build_rc != 0:
+            return build_rc
+
+    models = args.model if args.model else [DEFAULT_BENCH_MODEL]
+    bench_cmd_parts = ["./llama-bench", "-o", "json"]
+    for m in models:
+        bench_cmd_parts.extend(["-m", shlex.quote(os.path.expanduser(m))])
+    if args.ngl is not None:
+        bench_cmd_parts.extend(["-ngl", str(args.ngl)])
+    if args.bench_args:
+        bench_cmd_parts.append(args.bench_args.strip())
+
+    bench_cmd_line = " ".join(bench_cmd_parts) + " > out/bench.json"
+
+    jobs: list[dict[str, Any]] = []
+    for stack, gpu in bench_pairs:
+        arch = gpu["arch"]
+        gpu_name = gpu["name"]
+        gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
+        run_name = f"{stack}-{arch}-{gpu_slug}"
+        job_dir = os.path.join(bench_base, commit_hash, run_name)
+        binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
+        out_dir = os.path.join(job_dir, "out")
+        dest_json = os.path.join(job_dir, "bench.json")
+        script_path = os.path.join(job_dir, "bench.sh")
+        submit_path = os.path.join(job_dir, "bench.sub")
+        log_path = os.path.join(job_dir, "bench.log")
+        out_path = os.path.join(job_dir, "bench.out")
+        err_path = os.path.join(job_dir, "bench.err")
+
+        if bench_memory_override is not None:
+            request_memory_mb = bench_memory_override
+        elif isinstance(gpu.get("memory_mb"), (int, float)):
+            request_memory_mb = int(gpu["memory_mb"]) * args.gpus
+        else:
+            request_memory_mb = 16384
+
+        script_lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            "export PATH",
+            "",
+            "mkdir -p out",
+            '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
+            '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
+        ]
+        if gpu["backend"] == "ROCm":
+            script_lines.append("unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES || true")
+        script_lines.extend([
+            "chmod +x ./llama-bench",
+            f'echo "=== htllama bench: stack={stack} arch={arch} gpu={gpu_name} commit={commit_hash} ==="',
+            'echo "Host: $(hostname) | Workdir: $(pwd)"',
+            bench_cmd_line,
+            "",
+        ])
+        script_content = "\n".join(script_lines)
+
+        submit_lines: list[str] = []
+        if stack in DOCKER_STACKS:
+            submit_lines.extend([
+                "universe = docker",
+                f"docker_image = {DOCKER_STACKS[stack]}",
+            ])
+        submit_lines.extend([
+            f"executable = {script_path}",
+            "should_transfer_files = YES",
+            "when_to_transfer_output = ON_EXIT",
+            f"transfer_input_files = {binary_path}",
+            "transfer_output_files = out",
+            f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
+            f"output = {out_path}",
+            f"error = {err_path}",
+            f"log = {log_path}",
+            f"request_gpus = {args.gpus}",
+            f'require_gpus = DeviceName == "{_classad_escape(gpu_name)}"',
+            f"request_cpus = {args.cpus}",
+            f"request_memory = {request_memory_mb}",
+            "queue",
+        ])
+        submit_content = "\n".join(submit_lines) + "\n"
+
+        if args.dry_run:
+            print(f"=== [{run_name}] submit description ({submit_path}) ===")
+            print(submit_content, end="")
+            print(f"=== [{run_name}] bench script ({script_path}) ===")
+            print(script_content, end="")
+            continue
+
+        os.makedirs(job_dir, exist_ok=True)
+        for stale in (log_path, out_path, err_path, dest_json):
+            if os.path.exists(stale):
+                os.unlink(stale)
+
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(script_content)
+        os.chmod(script_path, 0o755)
+
+        with open(submit_path, "w", encoding="utf-8") as f:
+            f.write(submit_content)
+
+        cmd = ["condor_submit"]
+        if args.pool:
+            cmd.extend(["-pool", args.pool])
+        cmd.append(submit_path)
+
+        print(
+            f"Submitting bench job for {commit_hash[:12]} on {gpu_name!r} "
+            f"(stack: {stack}, arch: {arch}, {args.gpus} GPU, {args.cpus} CPUs, {request_memory_mb} MiB RAM)...",
+            file=sys.stderr,
+        )
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print(
+                f"Error submitting bench job for {run_name!r}: {res.stderr.strip() or res.stdout.strip()}",
+                file=sys.stderr,
+            )
+            return 1
+        if res.stdout.strip():
+            print(f"  [{run_name}] {res.stdout.strip()}", file=sys.stderr)
+
+        jobs.append({
+            "run_name": run_name,
+            "stack": stack,
+            "arch": arch,
+            "gpu_name": gpu_name,
+            "dest_json": dest_json,
+            "out_dir": out_dir,
+            "log_path": log_path,
+            "out_path": out_path,
+            "err_path": err_path,
+        })
+
+    if args.dry_run:
+        return 0
+
+    if args.no_wait:
+        for job in jobs:
+            print(f"[{job['run_name']}] output -> {job['dest_json']} (log: {job['log_path']})")
+        return 0
+
+    print("Waiting for HTCondor benchmark job(s) to finish...", file=sys.stderr)
+    wait_procs = [
+        (job, subprocess.Popen(["condor_wait", job["log_path"]], stdout=subprocess.DEVNULL))
+        for job in jobs
+    ]
+
+    failed = False
+    collected: list[dict[str, Any]] = []
+    for job, proc in wait_procs:
+        wait_rc = proc.wait()
+        exit_code = _job_exit_code_from_log(job["log_path"])
+        staged_json = os.path.join(job["out_dir"], "bench.json")
+        if os.path.isfile(staged_json):
+            os.replace(staged_json, job["dest_json"])
+        if os.path.isdir(job["out_dir"]):
+            try:
+                os.rmdir(job["out_dir"])
+            except OSError:
+                pass
+
+        if wait_rc != 0 or (exit_code is not None and exit_code != 0) or not os.path.isfile(job["dest_json"]):
+            failed = True
+            print(
+                f"[{job['run_name']}] FAILED (exit_code={exit_code}). "
+                f"Check {job['err_path']} and {job['out_path']}.",
+                file=sys.stderr,
+            )
+            continue
+
+        try:
+            with open(job["dest_json"], "r", encoding="utf-8") as f:
+                rows = json.load(f)
+            if not isinstance(rows, list):
+                rows = [rows]
+            collected.append({
+                "stack": job["stack"],
+                "arch": job["arch"],
+                "gpu_name": job["gpu_name"],
+                "json_path": job["dest_json"],
+                "rows": rows,
+            })
+        except Exception as exc:
+            failed = True
+            print(f"[{job['run_name']}] FAILED to parse {job['dest_json']}: {exc}", file=sys.stderr)
+
+    if collected:
+        summary_path = os.path.join(bench_base, commit_hash, "summary.json")
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(collected, f, indent=2)
+        print()
+        _print_bench_summary(collected)
 
     return 1 if failed else 0
 
@@ -969,6 +1363,137 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print generated submit descriptions and build scripts without submitting.",
     )
 
+    bench_parser = subparsers.add_parser(
+        "bench",
+        help="Build (if needed) and run llama-bench on HTCondor GPUs, collecting JSON results.",
+    )
+    bench_parser.add_argument(
+        "commit",
+        help="llama.cpp commit SHA, tag, or branch to benchmark.",
+    )
+    bench_parser.add_argument(
+        "-m",
+        "--model",
+        action="append",
+        default=None,
+        help=f"Path to GGUF model file passed to llama-bench (repeatable; default: {DEFAULT_BENCH_MODEL}).",
+    )
+    bench_parser.add_argument(
+        "-s",
+        "--stack",
+        action="append",
+        choices=STACK_CHOICES,
+        default=None,
+        help="Target stack to benchmark (repeatable; default: host).",
+    )
+    bench_parser.add_argument(
+        "-g",
+        "--gpu",
+        action="append",
+        default=None,
+        help="Case-insensitive GPU DeviceName substring filter (repeatable; default: all GPU models).",
+    )
+    bench_parser.add_argument(
+        "-a",
+        "--arch",
+        action="append",
+        default=None,
+        help="GPU architecture filter/override, e.g. cc89, gfx1151 (repeatable).",
+    )
+    bench_parser.add_argument(
+        "--gpus",
+        type=int,
+        default=1,
+        help="Number of GPUs to request per benchmark job (default: 1).",
+    )
+    bench_parser.add_argument(
+        "-c",
+        "--cpus",
+        type=int,
+        default=4,
+        help="Number of CPU cores to request per benchmark job (default: 4).",
+    )
+    bench_parser.add_argument(
+        "--memory",
+        "--ram",
+        dest="memory",
+        default=None,
+        help="RAM to request per benchmark job (default: matched GPU VRAM).",
+    )
+    bench_parser.add_argument(
+        "-ngl",
+        "--n-gpu-layers",
+        dest="ngl",
+        type=int,
+        default=None,
+        help="Number of layers to offload to GPU (-ngl passed to llama-bench).",
+    )
+    bench_parser.add_argument(
+        "--bench-args",
+        default=None,
+        help="Additional arguments passed to llama-bench.",
+    )
+    bench_parser.add_argument(
+        "--builds-dir",
+        default=DEFAULT_BUILDS_DIR,
+        help=f"Base directory for built llama-bench binaries (default: {DEFAULT_BUILDS_DIR}).",
+    )
+    bench_parser.add_argument(
+        "--dir",
+        "--repo",
+        dest="dir",
+        default=None,
+        help="Custom local directory for llama.cpp checkout if building is needed.",
+    )
+    bench_parser.add_argument(
+        "--repo-url",
+        default=DEFAULT_REPO_URL,
+        help=f"Git repository URL for llama.cpp (default: {DEFAULT_REPO_URL}).",
+    )
+    bench_parser.add_argument(
+        "--ccache-dir",
+        default=DEFAULT_CCACHE_DIR,
+        help=f"ccache directory for host builds (default: {DEFAULT_CCACHE_DIR}).",
+    )
+    bench_parser.add_argument(
+        "--cmake-args",
+        default=None,
+        help="Additional CMake arguments if building is needed.",
+    )
+    bench_parser.add_argument(
+        "--build-cpus",
+        type=int,
+        default=16,
+        help="CPU cores to request if building is needed (default: 16).",
+    )
+    bench_parser.add_argument(
+        "--build-memory",
+        default="16G",
+        help="RAM to request if building is needed (default: 16G).",
+    )
+    bench_parser.add_argument(
+        "-o",
+        "--output",
+        default=DEFAULT_BENCH_DIR,
+        help=f"Base output directory for benchmark JSON results (default: {DEFAULT_BENCH_DIR}).",
+    )
+    bench_parser.add_argument(
+        "--pool",
+        help="HTCondor collector host (defaults to configured pool).",
+    )
+    bench_parser.add_argument(
+        "--no-wait",
+        "--detach",
+        dest="no_wait",
+        action="store_true",
+        help="Submit benchmark job(s) and exit without waiting for completion.",
+    )
+    bench_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print generated submit descriptions and scripts without submitting.",
+    )
+
     return parser
 
 
@@ -980,6 +1505,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_shell(args)
     if args.command == "build":
         return _cmd_build(args)
+    if args.command == "bench":
+        return _cmd_bench(args)
     return _cmd_list(args)
 
 
