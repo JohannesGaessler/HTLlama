@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import hashlib
 import json
 import math
 import os
@@ -909,10 +910,10 @@ def _sort_row_key(row_key: tuple[str, ...]) -> tuple[Any, ...]:
 def _extract_bench_rows(
     collected: list[dict[str, Any]],
     drop_reps: int = 0,
-) -> list[tuple[tuple[str, str], tuple[str, ...], float | None, float | None, list[float]]]:
+) -> list[tuple[tuple[str, str], tuple[str, ...], float | None, float | None, list[tuple[str, float]]]]:
     """Aggregate benchmark rows across runs using median runtime (ns) converted to t/s.
 
-    Returns [((gpu_name, arch), (model, test_name, ubatch), median_ts, None, samples_ts), ...].
+    Returns [((gpu_name, arch), (model, test_name, ubatch), median_ts, None, [(label, ts), ...]), ...].
     """
     agg: dict[tuple[tuple[str, str], tuple[str, ...]], dict[str, Any]] = {}
     ordered_keys: list[tuple[tuple[str, str], tuple[str, ...]]] = []
@@ -921,6 +922,8 @@ def _extract_bench_rows(
         stack = entry["stack"]
         arch = str(entry.get("arch") or "")
         gpu_name = entry["gpu_name"]
+        run_id = int(entry.get("run_index") or 1)
+        entry_drop_reps = int(entry["drop_reps"]) if entry.get("drop_reps") is not None else drop_reps
         for row in entry["rows"]:
             model = str(row.get("model_type") or os.path.basename(row.get("model_filename", "-")))
             ubatch = str(row.get("n_ubatch") if row.get("n_ubatch") is not None else "-")
@@ -939,41 +942,46 @@ def _extract_bench_rows(
             full_key = (group_key, row_key)
             if full_key not in agg:
                 ordered_keys.append(full_key)
-                agg[full_key] = {"n_tokens": n_tokens, "samples_ns": [], "fallback_ts": []}
+                agg[full_key] = {"n_tokens": n_tokens, "samples": [], "fallback_ts": []}
 
             raw_samples = row.get("samples_ns")
             if isinstance(raw_samples, list) and raw_samples:
-                kept = raw_samples[drop_reps:] if drop_reps > 0 else raw_samples
+                kept = raw_samples[entry_drop_reps:] if entry_drop_reps > 0 else raw_samples
                 if not kept:
                     raise ValueError(
-                        f"--drop-reps {drop_reps} leaves no samples for {stack}/{gpu_name}/{test_name} "
+                        f"--drop-reps {entry_drop_reps} leaves no samples for {stack}/{gpu_name}/{test_name} "
                         f"(only {len(raw_samples)} repetitions recorded)."
                     )
-                agg[full_key]["samples_ns"].extend(float(x) for x in kept)
+                start_rep = (entry_drop_reps + 1) if entry_drop_reps > 0 else 1
+                for rep_id, x in enumerate(kept, start=start_rep):
+                    agg[full_key]["samples"].append((run_id, rep_id, float(x)))
             else:
                 avg_ts = row.get("avg_ts")
                 if isinstance(avg_ts, (int, float)) and avg_ts > 0:
                     if n_tokens > 0:
-                        agg[full_key]["samples_ns"].append((n_tokens * 1e9) / float(avg_ts))
+                        agg[full_key]["samples"].append((run_id, 1, (n_tokens * 1e9) / float(avg_ts)))
                     else:
-                        agg[full_key]["fallback_ts"].append(float(avg_ts))
+                        agg[full_key]["fallback_ts"].append((run_id, 1, float(avg_ts)))
 
     ordered_keys.sort(key=lambda fk: (_sort_gpu_group_key(fk[0]), _sort_row_key(fk[1])))
 
-    extracted: list[tuple[tuple[str, str], tuple[str, ...], float | None, float | None, list[float]]] = []
+    extracted: list[tuple[tuple[str, str], tuple[str, ...], float | None, float | None, list[tuple[str, float]]]] = []
     for full_key in ordered_keys:
         group_key, row_key = full_key
         bucket = agg[full_key]
-        samples_ns: list[float] = bucket["samples_ns"]
+        labeled_ns: list[tuple[int, int, float]] = sorted(bucket["samples"], key=lambda item: (item[0], item[1]))
         n_tokens: int = bucket["n_tokens"]
-        if samples_ns and n_tokens > 0:
+        if labeled_ns and n_tokens > 0:
+            samples_ns = [ns for _, _, ns in labeled_ns]
             median_ns = statistics.median(samples_ns)
             median_ts = (n_tokens * 1e9) / median_ns
-            samples_ts = [(n_tokens * 1e9) / ns for ns in samples_ns]
+            samples_ts = [(f"{r_id}.{rep_id}", (n_tokens * 1e9) / ns) for r_id, rep_id, ns in labeled_ns]
             extracted.append((group_key, row_key, median_ts, None, samples_ts))
         elif bucket["fallback_ts"]:
-            fb = [float(x) for x in bucket["fallback_ts"]]
-            extracted.append((group_key, row_key, statistics.median(fb), None, fb))
+            labeled_fb: list[tuple[int, int, float]] = sorted(bucket["fallback_ts"], key=lambda item: (item[0], item[1]))
+            fb_vals = [val for _, _, val in labeled_fb]
+            fb_labeled = [(f"{r_id}.{rep_id}", val) for r_id, rep_id, val in labeled_fb]
+            extracted.append((group_key, row_key, statistics.median(fb_vals), None, fb_labeled))
         else:
             extracted.append((group_key, row_key, None, None, []))
     return extracted
@@ -1020,8 +1028,8 @@ def _print_bench_summary(
     for group_key, row_key, avg_ts, stddev_ts, samples_ts in extracted:
         if per_sample:
             if samples_ts:
-                for idx, val in enumerate(samples_ts, start=1):
-                    groups.setdefault(group_key, []).append([*row_key, str(idx), _format_ts(val, None)])
+                for sample_label, val in samples_ts:
+                    groups.setdefault(group_key, []).append([*row_key, sample_label, _format_ts(val, None)])
             else:
                 groups.setdefault(group_key, []).append([*row_key, "-", "-"])
         else:
@@ -1044,7 +1052,7 @@ def _print_compare_summary(
     new_extracted = _extract_bench_rows(new_collected, drop_reps=drop_reps)
     base_extracted = _extract_bench_rows(base_collected, drop_reps=drop_reps)
 
-    new_map: dict[tuple[tuple[str, str], tuple[str, ...]], tuple[float | None, float | None, list[float]]] = {}
+    new_map: dict[tuple[tuple[str, str], tuple[str, ...]], tuple[float | None, float | None, list[tuple[str, float]]]] = {}
     ordered_keys: list[tuple[tuple[str, str], tuple[str, ...]]] = []
     for group_key, row_key, avg_ts, std_ts, samples_ts in new_extracted:
         fk = (group_key, row_key)
@@ -1052,7 +1060,7 @@ def _print_compare_summary(
             ordered_keys.append(fk)
         new_map[fk] = (avg_ts, std_ts, samples_ts)
 
-    base_map: dict[tuple[tuple[str, str], tuple[str, ...]], tuple[float | None, float | None, list[float]]] = {}
+    base_map: dict[tuple[tuple[str, str], tuple[str, ...]], tuple[float | None, float | None, list[tuple[str, float]]]] = {}
     for group_key, row_key, avg_ts, std_ts, samples_ts in base_extracted:
         fk = (group_key, row_key)
         if fk not in new_map and fk not in base_map:
@@ -1078,13 +1086,15 @@ def _print_compare_summary(
         base_avg, base_std, base_samples = base_map.get(fk, (None, None, []))
         new_avg, new_std, new_samples = new_map.get(fk, (None, None, []))
         if per_sample:
-            n_samples = max(len(base_samples), len(new_samples))
-            if n_samples == 0:
+            base_by_lbl = dict(base_samples)
+            new_by_lbl = dict(new_samples)
+            all_labels = list(dict.fromkeys([*(lbl for lbl, _ in base_samples), *(lbl for lbl, _ in new_samples)]))
+            if not all_labels:
                 groups.setdefault(group_key, []).append([*row_key, "-", "-", "-", "-"])
             else:
-                for i in range(n_samples):
-                    b_val = base_samples[i] if i < len(base_samples) else None
-                    n_val = new_samples[i] if i < len(new_samples) else None
+                for lbl in all_labels:
+                    b_val = base_by_lbl.get(lbl)
+                    n_val = new_by_lbl.get(lbl)
                     if b_val is not None and n_val is not None and b_val > 0:
                         pct = ((n_val - b_val) / b_val) * 100.0
                         diff_str = f"{pct:+.2f}%"
@@ -1092,7 +1102,7 @@ def _print_compare_summary(
                         diff_str = "-"
                     groups.setdefault(group_key, []).append([
                         *row_key,
-                        str(i + 1),
+                        lbl,
                         _format_ts(b_val, None),
                         _format_ts(n_val, None),
                         diff_str,
@@ -1114,6 +1124,143 @@ def _print_compare_summary(
         if idx > 0:
             print()
         _print_grouped_table(_pretty_gpu_name(*group_key), headers, rows)
+
+
+def _format_bench_list_param(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, list):
+        parts = [str(x).strip() for x in val if str(x).strip()]
+        return ",".join(parts) if parts else None
+    text = str(val).strip()
+    return text if text else None
+
+
+def _format_nvidia_clock_range(val: Any, flag_name: str) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{flag_name} must be an integer or [min, max] clock range in MHz.")
+    if isinstance(val, int):
+        if val < 0:
+            raise ValueError(f"{flag_name} must be non-negative (got {val}).")
+        return f"{val},{val}"
+    if isinstance(val, list):
+        raw_parts = [str(x).strip() for x in val]
+    elif isinstance(val, str):
+        raw_parts = [p.strip() for p in val.split(",") if p.strip()]
+    else:
+        raise ValueError(f"{flag_name} must be an integer, string, or [min, max] list.")
+    if not raw_parts or len(raw_parts) > 2:
+        raise ValueError(f"{flag_name} must specify 1 or 2 integer MHz values (got {val!r}).")
+    nums: list[int] = []
+    for p in raw_parts:
+        if not p.isdigit():
+            raise ValueError(f"{flag_name} values must be non-negative integers in MHz (got {p!r}).")
+        nums.append(int(p))
+    if len(nums) == 1:
+        return f"{nums[0]},{nums[0]}"
+    if nums[0] > nums[1]:
+        raise ValueError(f"{flag_name} lower limit ({nums[0]}) cannot exceed upper limit ({nums[1]}).")
+    return f"{nums[0]},{nums[1]}"
+
+
+def _bench_params_sig(
+    models: list[str],
+    depth_str: str | None,
+    ubatch_str: str | None,
+    ngl: int | None,
+    bench_args: str | None,
+    gpu_clocks: str | None = None,
+    mem_clocks: str | None = None,
+) -> tuple[str, str]:
+    d_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", depth_str).strip("_") if depth_str is not None else "default"
+    ub_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", ubatch_str).strip("_") if ubatch_str is not None else "default"
+    payload_dict: dict[str, Any] = {
+        "models": [os.path.expanduser(m) for m in models],
+        "depth": depth_str,
+        "ubatch": ubatch_str,
+        "ngl": ngl,
+        "bench_args": (bench_args or "").strip(),
+    }
+    if gpu_clocks is not None:
+        payload_dict["gpu_clocks"] = gpu_clocks
+    if mem_clocks is not None:
+        payload_dict["mem_clocks"] = mem_clocks
+    payload = json.dumps(payload_dict, sort_keys=True)
+    sig = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+    return f"d-{d_slug}_ub-{ub_slug}_{sig}", sig
+
+
+def _bench_model_cache_path(
+    bench_base: str,
+    commit_hash: str,
+    run_name: str,
+    model: str,
+    depth_str: str | None,
+    ubatch_str: str | None,
+    ngl: int | None,
+    bench_args: str | None,
+    run_index: int | None,
+    gpu_clocks: str | None = None,
+    mem_clocks: str | None = None,
+) -> str:
+    exp_model = os.path.expanduser(model)
+    model_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(exp_model)).strip("_") or "model"
+    params_slug, _ = _bench_params_sig(
+        [exp_model], depth_str, ubatch_str, ngl, bench_args, gpu_clocks=gpu_clocks, mem_clocks=mem_clocks
+    )
+    parts = [bench_base, commit_hash, run_name, f"{model_slug}_{params_slug}"]
+    if run_index is not None:
+        parts.append(f"run_{run_index}")
+    parts.append("bench.json")
+    return os.path.join(*parts)
+
+
+def _match_model_for_row(row: dict[str, Any], models: list[str]) -> str | None:
+    if len(models) == 1:
+        return models[0]
+    row_mf = str(row.get("model_filename") or "")
+    if not row_mf:
+        return None
+    row_exp = os.path.expanduser(row_mf)
+    for m in models:
+        if row_mf == m or row_exp == os.path.expanduser(m):
+            return m
+    row_base = os.path.basename(row_exp)
+    matches = [m for m in models if os.path.basename(os.path.expanduser(m)) == row_base]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _save_split_bench_json(
+    staged_json: str,
+    model_dest_jsons: list[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    with open(staged_json, "r", encoding="utf-8") as f:
+        rows = json.load(f)
+    if not isinstance(rows, list):
+        rows = [rows]
+    if not rows:
+        raise ValueError(f"Empty JSON output in {staged_json}")
+
+    models = [m for m, _ in model_dest_jsons]
+    by_model: dict[str, list[dict[str, Any]]] = {m: [] for m in models}
+    for row in rows:
+        matched = _match_model_for_row(row, models)
+        if matched is not None:
+            by_model[matched].append(row)
+
+    for m, dest_json in model_dest_jsons:
+        m_rows = by_model[m]
+        if not m_rows:
+            raise ValueError(f"No benchmark rows found for model {m!r} in {staged_json}")
+        os.makedirs(os.path.dirname(dest_json), exist_ok=True)
+        with open(dest_json, "w", encoding="utf-8") as f:
+            json.dump(m_rows, f, indent=2)
+
+    return rows
 
 
 def _submit_and_wait_single_bench(
@@ -1142,7 +1289,8 @@ def _submit_and_wait_single_bench(
             return True, None
 
     os.makedirs(item["job_dir"], exist_ok=True)
-    for stale in (log_path, out_path, err_path, dest_json):
+    model_dest_jsons: list[tuple[str, str]] = item.get("model_dest_jsons") or [("default", dest_json)]
+    for stale in (log_path, out_path, err_path, *(dj for _, dj in model_dest_jsons)):
         if os.path.exists(stale):
             os.unlink(stale)
 
@@ -1172,40 +1320,41 @@ def _submit_and_wait_single_bench(
     wait_proc = subprocess.run(["condor_wait", log_path], stdout=subprocess.DEVNULL)
     exit_code = _job_exit_code_from_log(log_path)
     staged_json = os.path.join(out_dir, "bench.json")
-    if os.path.isfile(staged_json):
-        os.replace(staged_json, dest_json)
+    staged_ok = False
+    rows: list[dict[str, Any]] = []
+    if wait_proc.returncode == 0 and (exit_code is None or exit_code == 0) and os.path.isfile(staged_json):
+        try:
+            rows = _save_split_bench_json(staged_json, model_dest_jsons)
+            os.unlink(staged_json)
+            staged_ok = True
+        except Exception as exc:
+            _log(f"[{label}] FAILED to parse/split {staged_json}: {exc}")
     if os.path.isdir(out_dir):
         try:
             os.rmdir(out_dir)
         except OSError:
             pass
 
-    if wait_proc.returncode != 0 or (exit_code is not None and exit_code != 0) or not os.path.isfile(dest_json):
+    if not staged_ok:
         _log(
             f"[{label}] FAILED (exit_code={exit_code}). "
             f"Check {err_path} and {out_path}."
         )
         return True, None
 
-    try:
-        with open(dest_json, "r", encoding="utf-8") as f:
-            rows = json.load(f)
-        if not isinstance(rows, list):
-            rows = [rows]
-        entry: dict[str, Any] = {
-            "stack": stack,
-            "arch": arch,
-            "gpu_name": gpu_name,
-            "json_path": dest_json,
-            "rows": rows,
-        }
-        if item["case_name"] is not None:
-            entry["case"] = item["case_name"]
-        _log(f"[{label}] OK -> {dest_json}")
-        return False, entry
-    except Exception as exc:
-        _log(f"[{label}] FAILED to parse {dest_json}: {exc}")
-        return True, None
+    entry: dict[str, Any] = {
+        "stack": stack,
+        "arch": arch,
+        "gpu_name": gpu_name,
+        "run_index": item.get("run_index") or 1,
+        "drop_reps": item.get("drop_reps", 0),
+        "json_path": dest_json,
+        "rows": rows,
+    }
+    if item["case_name"] is not None:
+        entry["case"] = item["case_name"]
+    _log(f"[{label}] OK -> {', '.join(dj for _, dj in model_dest_jsons)}")
+    return False, entry
 
 
 def _start_parallel_builds(
@@ -1464,15 +1613,16 @@ def _prepare_bench_plan(
         print("Error: no matching stack/GPU pairs to benchmark.", file=sys.stderr)
         return 1, [], [], {}
 
-    models = args.model if args.model else [DEFAULT_BENCH_MODEL]
-    bench_cmd_parts = ["./llama-bench", "-o", "json"]
-    for m in models:
-        bench_cmd_parts.extend(["-m", shlex.quote(os.path.expanduser(m))])
-    if args.ngl is not None:
-        bench_cmd_parts.extend(["-ngl", str(args.ngl)])
-    if args.bench_args:
-        bench_cmd_parts.append(args.bench_args.strip())
-    bench_cmd_line = " ".join(bench_cmd_parts) + " > out/bench.json"
+    models = list(dict.fromkeys(args.model)) if args.model else [DEFAULT_BENCH_MODEL]
+    depth_str = _format_bench_list_param(getattr(args, "depth", None))
+    ubatch_str = _format_bench_list_param(getattr(args, "ubatch", None))
+    try:
+        gpu_clocks_str = _format_nvidia_clock_range(getattr(args, "gpu_clocks", None), "--gpu-clocks")
+        mem_clocks_str = _format_nvidia_clock_range(getattr(args, "mem_clocks", None), "--mem-clocks")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1, [], [], {}
+    cached_only = bool(getattr(args, "cached_only", False))
 
     cached_collected: list[dict[str, Any]] = []
     pending_items: list[dict[str, Any]] = []
@@ -1482,39 +1632,89 @@ def _prepare_bench_plan(
         backend = gpu["backend"]
         arch = gpu["arch"]
         gpu_name = gpu["name"]
+        eff_gpu_clocks = gpu_clocks_str if backend == "CUDA" else None
+        eff_mem_clocks = mem_clocks_str if backend == "CUDA" else None
         gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
         run_name = f"{stack}-{arch}-{gpu_slug}"
-        case_parts = [case_name, run_name] if case_name else [run_name]
-        if run_index is not None:
-            job_dir = os.path.join(bench_base, commit_hash, *case_parts, f"run_{run_index}")
-        else:
-            job_dir = os.path.join(bench_base, commit_hash, *case_parts)
-        dest_json = os.path.join(job_dir, "bench.json")
         label = f"{case_name}/{run_name}" if case_name else run_name
         if run_index is not None:
             label = f"{label}#run_{run_index}"
 
-        if not args.force and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
-            try:
-                with open(dest_json, "r", encoding="utf-8") as f:
-                    rows = json.load(f)
-                if not isinstance(rows, list):
-                    rows = [rows]
-                if rows:
-                    _log(f"Using cached result for {label}: {dest_json}")
-                    entry: dict[str, Any] = {
-                        "stack": stack,
-                        "arch": arch,
-                        "gpu_name": gpu_name,
-                        "json_path": dest_json,
-                        "rows": rows,
-                    }
-                    if case_name is not None:
-                        entry["case"] = case_name
-                    cached_collected.append(entry)
-                    continue
-            except Exception:
-                pass
+        uncached_model_dests: list[tuple[str, str]] = []
+        for m in models:
+            dest_json = _bench_model_cache_path(
+                bench_base,
+                commit_hash,
+                run_name,
+                m,
+                depth_str,
+                ubatch_str,
+                args.ngl,
+                args.bench_args,
+                run_index,
+                gpu_clocks=eff_gpu_clocks,
+                mem_clocks=eff_mem_clocks,
+            )
+            loaded_cached = False
+            if (cached_only or not args.force) and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
+                try:
+                    with open(dest_json, "r", encoding="utf-8") as f:
+                        rows = json.load(f)
+                    if not isinstance(rows, list):
+                        rows = [rows]
+                    if rows:
+                        _log(f"Using cached result for {label} ({os.path.basename(m)}): {dest_json}")
+                        entry: dict[str, Any] = {
+                            "stack": stack,
+                            "arch": arch,
+                            "gpu_name": gpu_name,
+                            "model": m,
+                            "run_index": run_index if run_index is not None else 1,
+                            "drop_reps": args.drop_reps,
+                            "json_path": dest_json,
+                            "rows": rows,
+                        }
+                        if case_name is not None:
+                            entry["case"] = case_name
+                        cached_collected.append(entry)
+                        loaded_cached = True
+                except Exception:
+                    pass
+            if not loaded_cached:
+                uncached_model_dests.append((m, dest_json))
+
+        if not uncached_model_dests or cached_only:
+            continue
+
+        uncached_models = [m for m, _ in uncached_model_dests]
+        job_subdir, _ = _bench_params_sig(
+            uncached_models,
+            depth_str,
+            ubatch_str,
+            args.ngl,
+            args.bench_args,
+            gpu_clocks=eff_gpu_clocks,
+            mem_clocks=eff_mem_clocks,
+        )
+        case_parts = [case_name, run_name, job_subdir] if case_name else [run_name, job_subdir]
+        if run_index is not None:
+            job_dir = os.path.join(bench_base, commit_hash, *case_parts, f"run_{run_index}")
+        else:
+            job_dir = os.path.join(bench_base, commit_hash, *case_parts)
+        dest_json = uncached_model_dests[0][1]
+
+        bench_cmd_parts = ["./llama-bench", "-o", "json"]
+        for m in uncached_models:
+            bench_cmd_parts.extend(["-m", shlex.quote(os.path.expanduser(m))])
+        if args.ngl is not None:
+            bench_cmd_parts.extend(["-ngl", str(args.ngl)])
+        if depth_str is not None:
+            bench_cmd_parts.extend(["-d", shlex.quote(depth_str)])
+        if ubatch_str is not None:
+            bench_cmd_parts.extend(["-ub", shlex.quote(ubatch_str)])
+        if args.bench_args:
+            bench_cmd_parts.append(args.bench_args.strip())
+        bench_cmd_line = " ".join(bench_cmd_parts) + " > out/bench.json"
 
         binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
         if not os.path.isfile(binary_path):
@@ -1601,8 +1801,14 @@ def _prepare_bench_plan(
             f'require_gpus = DeviceName == "{_classad_escape(gpu_name)}"',
             f"request_cpus = {args.cpus}",
             f"request_memory = {request_memory_mb}",
-            "queue",
         ])
+        if eff_gpu_clocks or eff_mem_clocks:
+            submit_lines.append('+HookKeyword = "HTLLAMA"')
+            if eff_gpu_clocks:
+                submit_lines.append(f'+HtllamaGpuClocks = "{eff_gpu_clocks}"')
+            if eff_mem_clocks:
+                submit_lines.append(f'+HtllamaMemClocks = "{eff_mem_clocks}"')
+        submit_lines.append("queue")
         submit_content = "\n".join(submit_lines) + "\n"
 
         pending_items.append({
@@ -1619,12 +1825,17 @@ def _prepare_bench_plan(
             "cpus": args.cpus,
             "request_memory_mb": request_memory_mb,
             "sleep": args.sleep,
+            "drop_reps": args.drop_reps,
+            "gpu_clocks": eff_gpu_clocks,
+            "mem_clocks": eff_mem_clocks,
             "bench_cmd_args": " ".join(bench_cmd_parts[1:]),
             "pool": args.pool,
             "binary_path": binary_path,
             "job_dir": job_dir,
+            "job_subdir": job_subdir,
             "out_dir": out_dir,
             "dest_json": dest_json,
+            "model_dest_jsons": uncached_model_dests,
             "script_path": script_path,
             "submit_path": submit_path,
             "log_path": log_path,
@@ -1736,9 +1947,19 @@ def _run_bench_for_commit(
                     continue
                 pair_candidates.append((stack, gpu))
 
+    models = list(dict.fromkeys(args.model)) if args.model else [DEFAULT_BENCH_MODEL]
+    depth_str = _format_bench_list_param(getattr(args, "depth", None))
+    ubatch_str = _format_bench_list_param(getattr(args, "ubatch", None))
+    try:
+        gpu_clocks_str = _format_nvidia_clock_range(getattr(args, "gpu_clocks", None), "--gpu-clocks")
+        mem_clocks_str = _format_nvidia_clock_range(getattr(args, "mem_clocks", None), "--mem-clocks")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1, commit_hash, []
+
     bench_pairs: list[tuple[str, dict[str, Any]]] = []
     cached_collected: list[dict[str, Any]] = []
-    pending_pairs: list[tuple[str, dict[str, Any]]] = []
+    pending_pairs: list[tuple[str, dict[str, Any], list[tuple[str, str]]]] = []
     needed_builds: dict[tuple[str, str, str], str] = {}
     for stack, gpu in pair_candidates:
         backend = gpu["backend"]
@@ -1746,38 +1967,59 @@ def _run_bench_for_commit(
         bench_pairs.append((stack, gpu))
 
         gpu_name = gpu["name"]
+        eff_gpu_clocks = gpu_clocks_str if backend == "CUDA" else None
+        eff_mem_clocks = mem_clocks_str if backend == "CUDA" else None
         gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
         run_name = f"{stack}-{arch}-{gpu_slug}"
-        case_parts = [case_name, run_name] if case_name else [run_name]
-        if run_index is not None:
-            dest_json = os.path.join(bench_base, commit_hash, *case_parts, f"run_{run_index}", "bench.json")
-        else:
-            dest_json = os.path.join(bench_base, commit_hash, *case_parts, "bench.json")
+        label = f"{case_name}/{run_name}" if case_name else run_name
 
-        if not args.force and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
-            try:
-                with open(dest_json, "r", encoding="utf-8") as f:
-                    rows = json.load(f)
-                if not isinstance(rows, list):
-                    rows = [rows]
-                if rows:
-                    label = f"{case_name}/{run_name}" if case_name else run_name
-                    print(f"Using cached result for {label}: {dest_json}", file=sys.stderr)
-                    entry: dict[str, Any] = {
-                        "stack": stack,
-                        "arch": arch,
-                        "gpu_name": gpu_name,
-                        "json_path": dest_json,
-                        "rows": rows,
-                    }
-                    if case_name is not None:
-                        entry["case"] = case_name
-                    cached_collected.append(entry)
-                    continue
-            except Exception:
-                pass
+        uncached_model_dests: list[tuple[str, str]] = []
+        for m in models:
+            dest_json = _bench_model_cache_path(
+                bench_base,
+                commit_hash,
+                run_name,
+                m,
+                depth_str,
+                ubatch_str,
+                args.ngl,
+                args.bench_args,
+                run_index,
+                gpu_clocks=eff_gpu_clocks,
+                mem_clocks=eff_mem_clocks,
+            )
+            loaded_cached = False
+            if not args.force and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
+                try:
+                    with open(dest_json, "r", encoding="utf-8") as f:
+                        rows = json.load(f)
+                    if not isinstance(rows, list):
+                        rows = [rows]
+                    if rows:
+                        print(f"Using cached result for {label} ({os.path.basename(m)}): {dest_json}", file=sys.stderr)
+                        entry: dict[str, Any] = {
+                            "stack": stack,
+                            "arch": arch,
+                            "gpu_name": gpu_name,
+                            "model": m,
+                            "run_index": run_index if run_index is not None else 1,
+                            "drop_reps": args.drop_reps,
+                            "json_path": dest_json,
+                            "rows": rows,
+                        }
+                        if case_name is not None:
+                            entry["case"] = case_name
+                        cached_collected.append(entry)
+                        loaded_cached = True
+                except Exception:
+                    pass
+            if not loaded_cached:
+                uncached_model_dests.append((m, dest_json))
 
-        pending_pairs.append((stack, gpu))
+        if not uncached_model_dests:
+            continue
+
+        pending_pairs.append((stack, gpu, uncached_model_dests))
         binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
         if not os.path.isfile(binary_path):
             needed_builds[(stack, backend, arch)] = binary_path
@@ -1806,31 +2048,45 @@ def _run_bench_for_commit(
         if build_rc != 0:
             return build_rc, commit_hash, []
 
-    models = args.model if args.model else [DEFAULT_BENCH_MODEL]
-    bench_cmd_parts = ["./llama-bench", "-o", "json"]
-    for m in models:
-        bench_cmd_parts.extend(["-m", shlex.quote(os.path.expanduser(m))])
-    if args.ngl is not None:
-        bench_cmd_parts.extend(["-ngl", str(args.ngl)])
-    if args.bench_args:
-        bench_cmd_parts.append(args.bench_args.strip())
-
-    bench_cmd_line = " ".join(bench_cmd_parts) + " > out/bench.json"
-
     jobs: list[dict[str, Any]] = []
-    for stack, gpu in pending_pairs:
+    for stack, gpu, uncached_model_dests in pending_pairs:
+        uncached_models = [m for m, _ in uncached_model_dests]
+        bench_cmd_parts = ["./llama-bench", "-o", "json"]
+        for m in uncached_models:
+            bench_cmd_parts.extend(["-m", shlex.quote(os.path.expanduser(m))])
+        if args.ngl is not None:
+            bench_cmd_parts.extend(["-ngl", str(args.ngl)])
+        if depth_str is not None:
+            bench_cmd_parts.extend(["-d", shlex.quote(depth_str)])
+        if ubatch_str is not None:
+            bench_cmd_parts.extend(["-ub", shlex.quote(ubatch_str)])
+        if args.bench_args:
+            bench_cmd_parts.append(args.bench_args.strip())
+        bench_cmd_line = " ".join(bench_cmd_parts) + " > out/bench.json"
+
         arch = gpu["arch"]
         gpu_name = gpu["name"]
+        eff_gpu_clocks = gpu_clocks_str if gpu["backend"] == "CUDA" else None
+        eff_mem_clocks = mem_clocks_str if gpu["backend"] == "CUDA" else None
         gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
         run_name = f"{stack}-{arch}-{gpu_slug}"
-        case_parts = [case_name, run_name] if case_name else [run_name]
+        job_subdir, _ = _bench_params_sig(
+            uncached_models,
+            depth_str,
+            ubatch_str,
+            args.ngl,
+            args.bench_args,
+            gpu_clocks=eff_gpu_clocks,
+            mem_clocks=eff_mem_clocks,
+        )
+        case_parts = [case_name, run_name, job_subdir] if case_name else [run_name, job_subdir]
         if run_index is not None:
             job_dir = os.path.join(bench_base, commit_hash, *case_parts, f"run_{run_index}")
         else:
             job_dir = os.path.join(bench_base, commit_hash, *case_parts)
         binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
         out_dir = os.path.join(job_dir, "out")
-        dest_json = os.path.join(job_dir, "bench.json")
+        dest_json = uncached_model_dests[0][1]
         script_path = os.path.join(job_dir, "bench.sh")
         submit_path = os.path.join(job_dir, "bench.sub")
         log_path = os.path.join(job_dir, "bench.log")
@@ -1904,8 +2160,14 @@ def _run_bench_for_commit(
             f'require_gpus = DeviceName == "{_classad_escape(gpu_name)}"',
             f"request_cpus = {args.cpus}",
             f"request_memory = {request_memory_mb}",
-            "queue",
         ])
+        if eff_gpu_clocks or eff_mem_clocks:
+            submit_lines.append('+HookKeyword = "HTLLAMA"')
+            if eff_gpu_clocks:
+                submit_lines.append(f'+HtllamaGpuClocks = "{eff_gpu_clocks}"')
+            if eff_mem_clocks:
+                submit_lines.append(f'+HtllamaMemClocks = "{eff_mem_clocks}"')
+        submit_lines.append("queue")
         submit_content = "\n".join(submit_lines) + "\n"
 
         if args.dry_run:
@@ -1916,7 +2178,7 @@ def _run_bench_for_commit(
             continue
 
         os.makedirs(job_dir, exist_ok=True)
-        for stale in (log_path, out_path, err_path, dest_json):
+        for stale in (log_path, out_path, err_path, *(dj for _, dj in uncached_model_dests)):
             if os.path.exists(stale):
                 os.unlink(stale)
 
@@ -1952,7 +2214,9 @@ def _run_bench_for_commit(
             "stack": stack,
             "arch": arch,
             "gpu_name": gpu_name,
+            "drop_reps": args.drop_reps,
             "dest_json": dest_json,
+            "model_dest_jsons": uncached_model_dests,
             "out_dir": out_dir,
             "log_path": log_path,
             "out_path": out_path,
@@ -1982,15 +2246,24 @@ def _run_bench_for_commit(
         wait_rc = proc.wait()
         exit_code = _job_exit_code_from_log(job["log_path"])
         staged_json = os.path.join(job["out_dir"], "bench.json")
-        if os.path.isfile(staged_json):
-            os.replace(staged_json, job["dest_json"])
+        staged_ok = False
+        rows: list[dict[str, Any]] = []
+        if wait_rc == 0 and (exit_code is None or exit_code == 0) and os.path.isfile(staged_json):
+            try:
+                rows = _save_split_bench_json(staged_json, job["model_dest_jsons"])
+                os.unlink(staged_json)
+                staged_ok = True
+            except Exception as exc:
+                failed = True
+                print(f"[{job['run_name']}] FAILED to parse/split {staged_json}: {exc}", file=sys.stderr)
+                continue
         if os.path.isdir(job["out_dir"]):
             try:
                 os.rmdir(job["out_dir"])
             except OSError:
                 pass
 
-        if wait_rc != 0 or (exit_code is not None and exit_code != 0) or not os.path.isfile(job["dest_json"]):
+        if not staged_ok:
             failed = True
             print(
                 f"[{job['run_name']}] FAILED (exit_code={exit_code}). "
@@ -1999,24 +2272,18 @@ def _run_bench_for_commit(
             )
             continue
 
-        try:
-            with open(job["dest_json"], "r", encoding="utf-8") as f:
-                rows = json.load(f)
-            if not isinstance(rows, list):
-                rows = [rows]
-            entry = {
-                "stack": job["stack"],
-                "arch": job["arch"],
-                "gpu_name": job["gpu_name"],
-                "json_path": job["dest_json"],
-                "rows": rows,
-            }
-            if case_name is not None:
-                entry["case"] = case_name
-            collected.append(entry)
-        except Exception as exc:
-            failed = True
-            print(f"[{job['run_name']}] FAILED to parse {job['dest_json']}: {exc}", file=sys.stderr)
+        entry = {
+            "stack": job["stack"],
+            "arch": job["arch"],
+            "gpu_name": job["gpu_name"],
+            "run_index": run_index if run_index is not None else 1,
+            "drop_reps": job.get("drop_reps", 0),
+            "json_path": job["dest_json"],
+            "rows": rows,
+        }
+        if case_name is not None:
+            entry["case"] = case_name
+        collected.append(entry)
 
     if collected and run_index is None:
         summary_path = os.path.join(bench_base, commit_hash, "summary.json")
@@ -2037,6 +2304,17 @@ def _run_bench_for_commit(
 CONFIG_KEY_ALIASES: dict[str, str] = {
     "ram": "memory",
     "n_gpu_layers": "ngl",
+    "n_depth": "depth",
+    "context_depth": "depth",
+    "d": "depth",
+    "n_ubatch": "ubatch",
+    "ub": "ubatch",
+    "gpu_clock": "gpu_clocks",
+    "lgc": "gpu_clocks",
+    "mem_clock": "mem_clocks",
+    "memory_clock": "mem_clocks",
+    "memory_clocks": "mem_clocks",
+    "lmc": "mem_clocks",
     "repo": "dir",
     "rerun": "force",
     "detach": "no_wait",
@@ -2116,7 +2394,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         return 1
 
     cases = _iter_cases(args)
-    if args.dry_run or args.no_wait:
+    if (args.dry_run or args.no_wait) and not args.cached_only:
         all_collected: list[dict[str, Any]] = []
         commit_hash: str | None = None
         for idx in range(1, args.runs + 1):
@@ -2137,7 +2415,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     try:
         commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
-            args.commit, args.repo_url, args.dir, False
+            args.commit, args.repo_url, args.dir, args.cached_only
         )
     except Exception as exc:
         print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
@@ -2207,6 +2485,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+    elif args.cached_only:
+        print("No cached benchmark results found.")
     return 1 if failed else 0
 
 
@@ -2253,7 +2533,8 @@ def _build_compare_pair_job(
     arch = new_item["arch"]
     gpu_name = new_item["gpu_name"]
 
-    case_parts = [case_name, run_name] if case_name else [run_name]
+    job_subdir = new_item.get("job_subdir")
+    case_parts = [p for p in (case_name, run_name, job_subdir) if p]
     if run_index is not None:
         job_dir = os.path.join(bench_base, new_hash, f"compare_{base_hash[:12]}", *case_parts, f"run_{run_index}")
     else:
@@ -2349,8 +2630,16 @@ def _build_compare_pair_job(
         f'require_gpus = DeviceName == "{_classad_escape(gpu_name)}"',
         f"request_cpus = {new_item['cpus']}",
         f"request_memory = {new_item['request_memory_mb']}",
-        "queue",
     ])
+    eff_gpu_clocks = new_item.get("gpu_clocks")
+    eff_mem_clocks = new_item.get("mem_clocks")
+    if eff_gpu_clocks or eff_mem_clocks:
+        submit_lines.append('+HookKeyword = "HTLLAMA"')
+        if eff_gpu_clocks:
+            submit_lines.append(f'+HtllamaGpuClocks = "{eff_gpu_clocks}"')
+        if eff_mem_clocks:
+            submit_lines.append(f'+HtllamaMemClocks = "{eff_mem_clocks}"')
+    submit_lines.append("queue")
     submit_content = "\n".join(submit_lines) + "\n"
 
     return {
@@ -2371,6 +2660,10 @@ def _build_compare_pair_job(
         "staged_new_bin": staged_new_bin,
         "base_dest_json": base_item["dest_json"],
         "new_dest_json": new_item["dest_json"],
+        "base_model_dest_jsons": base_item.get("model_dest_jsons") or [("default", base_item["dest_json"])],
+        "new_model_dest_jsons": new_item.get("model_dest_jsons") or [("default", new_item["dest_json"])],
+        "run_index": run_index if run_index is not None else 1,
+        "drop_reps": new_item.get("drop_reps", 0),
         "job_dir": job_dir,
         "out_dir": out_dir,
         "script_path": script_path,
@@ -2404,12 +2697,14 @@ def _submit_and_wait_compare_pair(
                 return True, None, None
 
     os.makedirs(pair_job["job_dir"], exist_ok=True)
+    base_model_dests: list[tuple[str, str]] = pair_job["base_model_dest_jsons"]
+    new_model_dests: list[tuple[str, str]] = pair_job["new_model_dest_jsons"]
     for stale in (
         pair_job["log_path"],
         pair_job["out_path"],
         pair_job["err_path"],
-        pair_job["base_dest_json"],
-        pair_job["new_dest_json"],
+        *(dj for _, dj in base_model_dests),
+        *(dj for _, dj in new_model_dests),
     ):
         if os.path.exists(stale):
             os.unlink(stale)
@@ -2444,14 +2739,26 @@ def _submit_and_wait_compare_pair(
     wait_proc = subprocess.run(["condor_wait", pair_job["log_path"]], stdout=subprocess.DEVNULL)
     exit_code = _job_exit_code_from_log(pair_job["log_path"])
 
-    for staged_name, dest_json in (
-        ("base.json", pair_job["base_dest_json"]),
-        ("new.json", pair_job["new_dest_json"]),
+    staged_base = os.path.join(pair_job["out_dir"], "base.json")
+    staged_new = os.path.join(pair_job["out_dir"], "new.json")
+    split_ok = False
+    base_rows: list[dict[str, Any]] = []
+    new_rows: list[dict[str, Any]] = []
+    if (
+        wait_proc.returncode == 0
+        and (exit_code is None or exit_code == 0)
+        and os.path.isfile(staged_base)
+        and os.path.isfile(staged_new)
     ):
-        staged = os.path.join(pair_job["out_dir"], staged_name)
-        if os.path.isfile(staged):
-            os.makedirs(os.path.dirname(dest_json), exist_ok=True)
-            os.replace(staged, dest_json)
+        try:
+            base_rows = _save_split_bench_json(staged_base, base_model_dests)
+            new_rows = _save_split_bench_json(staged_new, new_model_dests)
+            os.unlink(staged_base)
+            os.unlink(staged_new)
+            split_ok = True
+        except Exception as exc:
+            _log(f"[{label}] FAILED to parse/split output JSON: {exc}")
+
     if os.path.isdir(pair_job["out_dir"]):
         try:
             os.rmdir(pair_job["out_dir"])
@@ -2461,40 +2768,35 @@ def _submit_and_wait_compare_pair(
         if os.path.exists(staged_bin):
             os.unlink(staged_bin)
 
-    if (
-        wait_proc.returncode != 0
-        or (exit_code is not None and exit_code != 0)
-        or not os.path.isfile(pair_job["base_dest_json"])
-        or not os.path.isfile(pair_job["new_dest_json"])
-    ):
+    if not split_ok:
         _log(
             f"[{label}] FAILED (exit_code={exit_code}). "
             f"Check {pair_job['err_path']} and {pair_job['out_path']}."
         )
         return True, None, None
 
-    try:
-        entries: list[dict[str, Any]] = []
-        for dest_json in (pair_job["base_dest_json"], pair_job["new_dest_json"]):
-            with open(dest_json, "r", encoding="utf-8") as f:
-                rows = json.load(f)
-            if not isinstance(rows, list):
-                rows = [rows]
-            entry: dict[str, Any] = {
-                "stack": stack,
-                "arch": arch,
-                "gpu_name": pair_job["gpu_name"],
-                "json_path": dest_json,
-                "rows": rows,
-            }
-            if pair_job["case_name"] is not None:
-                entry["case"] = pair_job["case_name"]
-            entries.append(entry)
-        _log(f"[{label}] OK -> base={pair_job['base_dest_json']}, new={pair_job['new_dest_json']}")
-        return False, entries[0], entries[1]
-    except Exception as exc:
-        _log(f"[{label}] FAILED to parse output JSON: {exc}")
-        return True, None, None
+    entries: list[dict[str, Any]] = []
+    for dest_json, rows in (
+        (pair_job["base_dest_json"], base_rows),
+        (pair_job["new_dest_json"], new_rows),
+    ):
+        entry: dict[str, Any] = {
+            "stack": stack,
+            "arch": arch,
+            "gpu_name": pair_job["gpu_name"],
+            "run_index": pair_job.get("run_index") or 1,
+            "drop_reps": pair_job.get("drop_reps", 0),
+            "json_path": dest_json,
+            "rows": rows,
+        }
+        if pair_job["case_name"] is not None:
+            entry["case"] = pair_job["case_name"]
+        entries.append(entry)
+    _log(
+        f"[{label}] OK -> base={', '.join(dj for _, dj in base_model_dests)}, "
+        f"new={', '.join(dj for _, dj in new_model_dests)}"
+    )
+    return False, entries[0], entries[1]
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
@@ -2503,7 +2805,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         return 1
     try:
         new_hash, repo_dir, _ = _resolve_commit_and_prepare_repo(
-            args.commit, args.repo_url, args.dir, args.dry_run
+            args.commit, args.repo_url, args.dir, args.dry_run or args.cached_only
         )
     except Exception as exc:
         print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
@@ -2513,7 +2815,9 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         baseline_ref = args.baseline
     else:
         try:
-            baseline_ref = _resolve_merge_base_with_master(new_hash, repo_dir, args.repo_url, args.dry_run)
+            baseline_ref = _resolve_merge_base_with_master(
+                new_hash, repo_dir, args.repo_url, args.dry_run or args.cached_only
+            )
         except Exception as exc:
             print(f"Error finding merge-base with master: {exc}", file=sys.stderr)
             return 1
@@ -2532,7 +2836,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     cases = _iter_cases(args)
     try:
         base_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
-            baseline_ref, args.repo_url, args.dir, args.dry_run
+            baseline_ref, args.repo_url, args.dir, args.dry_run or args.cached_only
         )
     except Exception as exc:
         print(f"Error preparing baseline commit {baseline_ref!r}: {exc}", file=sys.stderr)
@@ -2556,38 +2860,51 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             if rc_b != 0:
                 return rc_b
 
+            models = list(dict.fromkeys(case_args.model)) if case_args.model else [DEFAULT_BENCH_MODEL]
             new_by_key = {(it["stack"], it["arch"], it["gpu_name"]): it for it in pending_n}
             base_by_key = {(it["stack"], it["arch"], it["gpu_name"]): it for it in pending_b}
-            cached_new_by_key = {(e["stack"], e["arch"], e["gpu_name"]): e for e in cached_n}
-            cached_base_by_key = {(e["stack"], e["arch"], e["gpu_name"]): e for e in cached_b}
+            cached_new_by_km = {(e["stack"], e["arch"], e["gpu_name"], e["model"]): e for e in cached_n}
+            cached_base_by_km = {(e["stack"], e["arch"], e["gpu_name"], e["model"]): e for e in cached_b}
 
             all_keys = list(dict.fromkeys([
-                *cached_new_by_key.keys(),
+                *((e["stack"], e["arch"], e["gpu_name"]) for e in cached_n),
                 *new_by_key.keys(),
-                *cached_base_by_key.keys(),
+                *((e["stack"], e["arch"], e["gpu_name"]) for e in cached_b),
                 *base_by_key.keys(),
             ]))
 
             for key in all_keys:
-                if key in cached_new_by_key and key in cached_base_by_key and not case_args.force:
-                    new_collected.append(cached_new_by_key[key])
-                    base_collected.append(cached_base_by_key[key])
+                uncached_models: list[str] = []
+                for m in models:
+                    km = (*key, m)
+                    if case_args.cached_only:
+                        if km in cached_new_by_km:
+                            new_collected.append(cached_new_by_km[km])
+                        if km in cached_base_by_km:
+                            base_collected.append(cached_base_by_km[km])
+                    elif km in cached_new_by_km and km in cached_base_by_km and not case_args.force:
+                        new_collected.append(cached_new_by_km[km])
+                        base_collected.append(cached_base_by_km[km])
+                    else:
+                        uncached_models.append(m)
+
+                if case_args.cached_only or not uncached_models:
                     continue
 
-                n_item = new_by_key.get(key)
-                b_item = base_by_key.get(key)
-                if n_item is None or b_item is None:
-                    # One side was cached without --force while the other was missing: force-plan both into one paired job.
-                    forced_args = copy.copy(case_args)
-                    forced_args.force = True
-                    if n_item is None:
-                        _, _, p_n, b_n = _prepare_bench_plan(new_hash, forced_args, run_index=run_index, case_name=case_name)
-                        n_item = next(it for it in p_n if (it["stack"], it["arch"], it["gpu_name"]) == key)
-                        builds_n.update(b_n)
-                    if b_item is None:
-                        _, _, p_b, b_b = _prepare_bench_plan(base_hash, forced_args, run_index=run_index, case_name=case_name)
-                        b_item = next(it for it in p_b if (it["stack"], it["arch"], it["gpu_name"]) == key)
-                        builds_b.update(b_b)
+                if set(uncached_models) == set(models) and key in new_by_key and key in base_by_key:
+                    n_item = new_by_key[key]
+                    b_item = base_by_key[key]
+                else:
+                    # Plan only the models that are not cached on both sides into one paired job.
+                    pair_args = copy.copy(case_args)
+                    pair_args.model = uncached_models
+                    pair_args.force = True
+                    _, _, p_n, b_n = _prepare_bench_plan(new_hash, pair_args, run_index=run_index, case_name=case_name)
+                    _, _, p_b, b_b = _prepare_bench_plan(base_hash, pair_args, run_index=run_index, case_name=case_name)
+                    n_item = next(it for it in p_n if (it["stack"], it["arch"], it["gpu_name"]) == key)
+                    b_item = next(it for it in p_b if (it["stack"], it["arch"], it["gpu_name"]) == key)
+                    builds_n.update(b_n)
+                    builds_b.update(b_b)
 
                 stack, arch, gpu_name = key
                 backend = n_item["backend"]
@@ -2662,6 +2979,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+    elif args.cached_only:
+        print("No cached benchmark results found.")
 
     return 1 if failed else 0
 
@@ -2908,9 +3227,35 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Number of layers to offload to GPU (-ngl passed to llama-bench).",
         )
         p.add_argument(
+            "-d",
+            "--depth",
+            "--n-depth",
+            dest="depth",
+            default=None,
+            help="Context depth (-d passed to llama-bench).",
+        )
+        p.add_argument(
+            "-ub",
+            "--ubatch",
+            "--n-ubatch",
+            dest="ubatch",
+            default=None,
+            help="Physical batch size (-ub passed to llama-bench).",
+        )
+        p.add_argument(
             "--bench-args",
             default=None,
             help="Additional arguments passed to llama-bench.",
+        )
+        p.add_argument(
+            "--gpu-clocks",
+            default=None,
+            help="NVIDIA GPU graphics clock lock range in MHz (<mhz> or <min>,<max> for nvidia-smi -lgc).",
+        )
+        p.add_argument(
+            "--mem-clocks",
+            default=None,
+            help="NVIDIA GPU memory clock lock range in MHz (<mhz> or <min>,<max> for nvidia-smi -lmc).",
         )
         p.add_argument(
             "--builds-dir",
@@ -2974,6 +3319,11 @@ def _build_parser() -> argparse.ArgumentParser:
             dest="force",
             action="store_true",
             help="Re-run benchmarks even if cached bench.json results already exist.",
+        )
+        p.add_argument(
+            "--cached-only",
+            action="store_true",
+            help="Only print the summary table from cached results without building or submitting jobs.",
         )
         p.add_argument(
             "--sleep",

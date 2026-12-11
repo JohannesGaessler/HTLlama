@@ -76,7 +76,11 @@ Options:
 - `-c`, `--cpus <N>` — CPU cores per job (default: `4`)
 - `--memory`, `--ram <size>` — RAM per job (default: matched GPU VRAM)
 - `-ngl`, `--n-gpu-layers <N>` — `-ngl` passed to `llama-bench`
+- `-d`, `--depth`, `--n-depth <spec>` — context depth (`-d` passed to `llama-bench`; also `depth` in TOML)
+- `-ub`, `--ubatch`, `--n-ubatch <spec>` — physical batch size (`-ub` passed to `llama-bench`; also `ubatch` in TOML)
 - `--bench-args <args>` — additional `llama-bench` arguments
+- `--gpu-clocks <spec>` — NVIDIA GPU graphics clock lock range in MHz (`<mhz>`, `<min>,<max>`, or TOML `[min, max]` passed to `nvidia-smi -lgc`; requires host hook)
+- `--mem-clocks <spec>` — NVIDIA GPU memory clock lock range in MHz (`<mhz>`, `<min>,<max>`, or TOML `[min, max]` passed to `nvidia-smi -lmc`; requires host hook)
 - `--sleep <seconds>` — seconds to sleep inside the job prior to running `llama-bench` (default: `0`)
 - `--drop-reps <N>` — initial `llama-bench` repetitions to drop from evaluation (default: `0`)
 - `--runs <N>` — number of benchmark runs (interleaved in `compare`, taking the median runtime before converting to t/s; default: `1`)
@@ -85,6 +89,7 @@ Options:
 - `--config <path>` — path to a TOML or JSON config file with `bench`/`compare` options (CLI flags override config values; supports `[benchmarks.<name>]` sections inheriting top-level defaults)
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--no-wait`, `--detach` — submit jobs and exit without waiting
+- `--cached-only` — only print the summary table from cached results without building or submitting jobs
 - `--dry-run` — print generated submit descriptions and scripts without submitting
 
 ### Compare two commits
