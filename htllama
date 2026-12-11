@@ -2,13 +2,16 @@
 """htllama - List HTCondor GPUs and launch interactive or llama.cpp workloads."""
 
 import argparse
+import copy
 import json
+import math
 import os
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 from typing import Any
 
@@ -849,10 +852,17 @@ def _gpu_arch_for_record(gpu: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_bench_rows(collected: list[dict[str, Any]]) -> list[tuple[tuple[str, str, str, str, str], float | None, float | None]]:
-    """Extract normalized ((stack, arch, gpu_name, model, test_name), avg_ts, stddev_ts) tuples."""
-    extracted: list[tuple[tuple[str, str, str, str, str], float | None, float | None]] = []
+def _extract_bench_rows(
+    collected: list[dict[str, Any]],
+    drop_reps: int = 0,
+) -> tuple[bool, list[tuple[tuple[str, ...], float | None, float | None]]]:
+    """Aggregate benchmark rows across runs by averaging runtimes (ns) then converting to t/s."""
+    has_cases = any(entry.get("case") is not None for entry in collected)
+    agg: dict[tuple[str, ...], dict[str, Any]] = {}
+    ordered_keys: list[tuple[str, ...]] = []
+
     for entry in collected:
+        case_name = entry.get("case")
         stack = entry["stack"]
         arch = entry["arch"]
         gpu_name = entry["gpu_name"]
@@ -860,18 +870,61 @@ def _extract_bench_rows(collected: list[dict[str, Any]]) -> list[tuple[tuple[str
             model = str(row.get("model_type") or os.path.basename(row.get("model_filename", "-")))
             n_prompt = int(row.get("n_prompt", 0) or 0)
             n_gen = int(row.get("n_gen", 0) or 0)
+            n_tokens = n_prompt + n_gen
             if n_prompt > 0 and n_gen == 0:
                 test_name = f"pp{n_prompt}"
             elif n_gen > 0 and n_prompt == 0:
                 test_name = f"tg{n_gen}"
             else:
                 test_name = f"pp{n_prompt}/tg{n_gen}"
-            avg_ts = row.get("avg_ts")
-            stddev_ts = row.get("stddev_ts")
-            avg_val = float(avg_ts) if isinstance(avg_ts, (int, float)) else None
-            std_val = float(stddev_ts) if isinstance(stddev_ts, (int, float)) and stddev_ts > 0 else None
-            extracted.append(((stack, arch, gpu_name, model, test_name), avg_val, std_val))
-    return extracted
+
+            if has_cases:
+                key: tuple[str, ...] = (str(case_name or "-"), stack, arch, gpu_name, model, test_name)
+            else:
+                key = (stack, arch, gpu_name, model, test_name)
+            if key not in agg:
+                ordered_keys.append(key)
+                agg[key] = {"n_tokens": n_tokens, "samples_ns": [], "fallback_ts": []}
+
+            raw_samples = row.get("samples_ns")
+            if isinstance(raw_samples, list) and raw_samples:
+                kept = raw_samples[drop_reps:] if drop_reps > 0 else raw_samples
+                if not kept:
+                    raise ValueError(
+                        f"--drop-reps {drop_reps} leaves no samples for {stack}/{gpu_name}/{test_name} "
+                        f"(only {len(raw_samples)} repetitions recorded)."
+                    )
+                agg[key]["samples_ns"].extend(float(x) for x in kept)
+            else:
+                avg_ts = row.get("avg_ts")
+                if isinstance(avg_ts, (int, float)) and avg_ts > 0:
+                    if n_tokens > 0:
+                        agg[key]["samples_ns"].append((n_tokens * 1e9) / float(avg_ts))
+                    else:
+                        agg[key]["fallback_ts"].append(float(avg_ts))
+
+    extracted: list[tuple[tuple[str, ...], float | None, float | None]] = []
+    for key in ordered_keys:
+        bucket = agg[key]
+        samples_ns: list[float] = bucket["samples_ns"]
+        n_tokens: int = bucket["n_tokens"]
+        if samples_ns and n_tokens > 0:
+            mean_ns = sum(samples_ns) / len(samples_ns)
+            avg_ts = (n_tokens * 1e9) / mean_ns
+            if len(samples_ns) > 1:
+                samples_ts = [(n_tokens * 1e9) / ns for ns in samples_ns]
+                mean_ts = sum(samples_ts) / len(samples_ts)
+                var_ts = sum((t - mean_ts) ** 2 for t in samples_ts) / (len(samples_ts) - 1)
+                std_ts: float | None = math.sqrt(var_ts)
+            else:
+                std_ts = None
+            extracted.append((key, avg_ts, std_ts))
+        elif bucket["fallback_ts"]:
+            fb = bucket["fallback_ts"]
+            extracted.append((key, sum(fb) / len(fb), None))
+        else:
+            extracted.append((key, None, None))
+    return has_cases, extracted
 
 
 def _format_ts(avg_ts: float | None, stddev_ts: float | None) -> str:
@@ -882,15 +935,16 @@ def _format_ts(avg_ts: float | None, stddev_ts: float | None) -> str:
     return f"{avg_ts:.2f}"
 
 
-def _print_bench_summary(results: list[dict[str, Any]]) -> None:
+def _print_bench_summary(results: list[dict[str, Any]], drop_reps: int = 0) -> None:
     if not results:
         print("No benchmark results collected.")
         return
 
-    headers = ["STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"]
+    has_cases, extracted = _extract_bench_rows(results, drop_reps=drop_reps)
+    headers = ["CASE", "STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"] if has_cases else ["STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"]
     rows: list[list[str]] = [
         [*key, _format_ts(avg_ts, stddev_ts)]
-        for key, avg_ts, stddev_ts in _extract_bench_rows(results)
+        for key, avg_ts, stddev_ts in extracted
     ]
 
     if not rows:
@@ -910,16 +964,25 @@ def _print_compare_summary(
     base_hash: str,
     new_collected: list[dict[str, Any]],
     base_collected: list[dict[str, Any]],
+    drop_reps: int = 0,
 ) -> None:
-    new_map: dict[tuple[str, str, str, str, str], tuple[float | None, float | None]] = {}
-    ordered_keys: list[tuple[str, str, str, str, str]] = []
-    for key, avg_ts, std_ts in _extract_bench_rows(new_collected):
+    has_cases_new, new_extracted = _extract_bench_rows(new_collected, drop_reps=drop_reps)
+    has_cases_base, base_extracted = _extract_bench_rows(base_collected, drop_reps=drop_reps)
+    has_cases = has_cases_new or has_cases_base
+
+    new_map: dict[tuple[str, ...], tuple[float | None, float | None]] = {}
+    ordered_keys: list[tuple[str, ...]] = []
+    for key, avg_ts, std_ts in new_extracted:
+        if has_cases and not has_cases_new:
+            key = ("-", *key)
         if key not in new_map:
             ordered_keys.append(key)
         new_map[key] = (avg_ts, std_ts)
 
-    base_map: dict[tuple[str, str, str, str, str], tuple[float | None, float | None]] = {}
-    for key, avg_ts, std_ts in _extract_bench_rows(base_collected):
+    base_map: dict[tuple[str, ...], tuple[float | None, float | None]] = {}
+    for key, avg_ts, std_ts in base_extracted:
+        if has_cases and not has_cases_base:
+            key = ("-", *key)
         if key not in new_map and key not in base_map:
             ordered_keys.append(key)
         base_map[key] = (avg_ts, std_ts)
@@ -928,12 +991,9 @@ def _print_compare_summary(
         print("No benchmark results to compare.")
         return
 
+    prefix_headers = ["CASE", "STACK", "ARCH", "GPU", "MODEL", "TEST"] if has_cases else ["STACK", "ARCH", "GPU", "MODEL", "TEST"]
     headers = [
-        "STACK",
-        "ARCH",
-        "GPU",
-        "MODEL",
-        "TEST",
+        *prefix_headers,
         f"BASE ({base_hash[:8]})",
         f"NEW ({new_hash[:8]})",
         "DIFF",
@@ -966,6 +1026,8 @@ def _run_bench_for_commit(
     commit: str,
     args: argparse.Namespace,
     print_summary: bool = True,
+    run_index: int | None = None,
+    case_name: str | None = None,
 ) -> tuple[int, str | None, list[dict[str, Any]]]:
     if args.cpus <= 0:
         print("Error: --cpus must be a positive integer.", file=sys.stderr)
@@ -975,6 +1037,15 @@ def _run_bench_for_commit(
         return 1, None, []
     if args.build_cpus <= 0:
         print("Error: --build-cpus must be a positive integer.", file=sys.stderr)
+        return 1, None, []
+    if args.sleep < 0:
+        print("Error: --sleep must be non-negative.", file=sys.stderr)
+        return 1, None, []
+    if args.drop_reps < 0:
+        print("Error: --drop-reps must be non-negative.", file=sys.stderr)
+        return 1, None, []
+    if args.runs <= 0:
+        print("Error: --runs must be a positive integer.", file=sys.stderr)
         return 1, None, []
 
     try:
@@ -1005,6 +1076,9 @@ def _run_bench_for_commit(
     if args.gpu:
         needles = [p.lower() for p in args.gpu]
         all_gpus = [g for g in all_gpus if any(n in g["name"].lower() for n in needles)]
+    if args.exclude_gpu:
+        ex_needles = [p.lower() for p in args.exclude_gpu]
+        all_gpus = [g for g in all_gpus if not any(ex in g["name"].lower() for ex in ex_needles)]
 
     unique_gpus: list[dict[str, Any]] = []
     seen_gpu_keys: set[tuple[str, str, str]] = set()
@@ -1059,7 +1133,11 @@ def _run_bench_for_commit(
         gpu_name = gpu["name"]
         gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
         run_name = f"{stack}-{arch}-{gpu_slug}"
-        dest_json = os.path.join(bench_base, commit_hash, run_name, "bench.json")
+        case_parts = [case_name, run_name] if case_name else [run_name]
+        if run_index is not None:
+            dest_json = os.path.join(bench_base, commit_hash, *case_parts, f"run_{run_index}", "bench.json")
+        else:
+            dest_json = os.path.join(bench_base, commit_hash, *case_parts, "bench.json")
 
         if not args.force and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
             try:
@@ -1068,14 +1146,18 @@ def _run_bench_for_commit(
                 if not isinstance(rows, list):
                     rows = [rows]
                 if rows:
-                    print(f"Using cached result for {run_name}: {dest_json}", file=sys.stderr)
-                    cached_collected.append({
+                    label = f"{case_name}/{run_name}" if case_name else run_name
+                    print(f"Using cached result for {label}: {dest_json}", file=sys.stderr)
+                    entry: dict[str, Any] = {
                         "stack": stack,
                         "arch": arch,
                         "gpu_name": gpu_name,
                         "json_path": dest_json,
                         "rows": rows,
-                    })
+                    }
+                    if case_name is not None:
+                        entry["case"] = case_name
+                    cached_collected.append(entry)
                     continue
             except Exception:
                 pass
@@ -1126,7 +1208,11 @@ def _run_bench_for_commit(
         gpu_name = gpu["name"]
         gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
         run_name = f"{stack}-{arch}-{gpu_slug}"
-        job_dir = os.path.join(bench_base, commit_hash, run_name)
+        case_parts = [case_name, run_name] if case_name else [run_name]
+        if run_index is not None:
+            job_dir = os.path.join(bench_base, commit_hash, *case_parts, f"run_{run_index}")
+        else:
+            job_dir = os.path.join(bench_base, commit_hash, *case_parts)
         binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
         out_dir = os.path.join(job_dir, "out")
         dest_json = os.path.join(job_dir, "bench.json")
@@ -1173,6 +1259,11 @@ def _run_bench_for_commit(
             "chmod +x ./llama-bench",
             f'echo "=== htllama bench: stack={stack} arch={arch} gpu={gpu_name} commit={commit_hash} ==="',
             'echo "Host: $(hostname) | Workdir: $(pwd)"',
+        ])
+        if args.sleep > 0:
+            sleep_arg = int(args.sleep) if float(args.sleep).is_integer() else args.sleep
+            script_lines.append(f"sleep {sleep_arg}")
+        script_lines.extend([
             run_cmd_line,
             "",
         ])
@@ -1298,32 +1389,152 @@ def _run_bench_for_commit(
                 rows = json.load(f)
             if not isinstance(rows, list):
                 rows = [rows]
-            collected.append({
+            entry = {
                 "stack": job["stack"],
                 "arch": job["arch"],
                 "gpu_name": job["gpu_name"],
                 "json_path": job["dest_json"],
                 "rows": rows,
-            })
+            }
+            if case_name is not None:
+                entry["case"] = case_name
+            collected.append(entry)
         except Exception as exc:
             failed = True
             print(f"[{job['run_name']}] FAILED to parse {job['dest_json']}: {exc}", file=sys.stderr)
 
-    if collected:
+    if collected and run_index is None:
         summary_path = os.path.join(bench_base, commit_hash, "summary.json")
         os.makedirs(os.path.dirname(summary_path), exist_ok=True)
         with open(summary_path, "w", encoding="utf-8") as f:
             json.dump(collected, f, indent=2)
-        if print_summary:
-            print()
-            _print_bench_summary(collected)
+    if collected and print_summary:
+        print()
+        try:
+            _print_bench_summary(collected, drop_reps=args.drop_reps)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1, commit_hash, collected
 
     return (1 if failed else 0), commit_hash, collected
 
 
+CONFIG_KEY_ALIASES: dict[str, str] = {
+    "ram": "memory",
+    "n_gpu_layers": "ngl",
+    "repo": "dir",
+    "rerun": "force",
+    "detach": "no_wait",
+}
+CONFIG_LIST_KEYS = {"model", "stack", "gpu", "exclude_gpu", "arch"}
+
+
+def _normalize_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for k, v in raw.items():
+        key = k.strip().lower().replace("-", "_")
+        key = CONFIG_KEY_ALIASES.get(key, key)
+        if key in CONFIG_LIST_KEYS and isinstance(v, str):
+            v = [v]
+        normalized[key] = v
+    return normalized
+
+
+def _load_bench_config(config_path: str) -> dict[str, Any]:
+    """Load a TOML or JSON config file and normalize keys for bench/compare."""
+    resolved = os.path.abspath(os.path.expanduser(config_path))
+    with open(resolved, "rb") as f:
+        if resolved.lower().endswith(".json"):
+            raw = json.load(f)
+        else:
+            try:
+                raw = tomllib.load(f)
+            except tomllib.TOMLDecodeError:
+                f.seek(0)
+                raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config file {config_path!r} must contain a table/object at the top level.")
+
+    benchmarks_raw = raw.get("benchmarks")
+    top_raw = {k: v for k, v in raw.items() if k != "benchmarks"}
+    normalized = _normalize_config_dict(top_raw)
+
+    if benchmarks_raw is not None:
+        if not isinstance(benchmarks_raw, dict) or not benchmarks_raw:
+            raise ValueError("'benchmarks' in config must be a non-empty table of named sections.")
+        cases: list[tuple[str, dict[str, Any]]] = []
+        for raw_name, case_dict in benchmarks_raw.items():
+            if not isinstance(case_dict, dict):
+                raise ValueError(f"[benchmarks.{raw_name}] must be a table/object.")
+            cases.append((_sanitize_ref(str(raw_name)), _normalize_config_dict(case_dict)))
+        normalized["benchmarks"] = cases
+
+    return normalized
+
+
+def _build_case_args(
+    args: argparse.Namespace,
+    case_cfg: dict[str, Any],
+    cli_dests: set[str],
+) -> argparse.Namespace:
+    case_args = copy.copy(args)
+    for k, v in case_cfg.items():
+        if k not in cli_dests:
+            setattr(case_args, k, v)
+    return case_args
+
+
+def _iter_cases(args: argparse.Namespace) -> list[tuple[str | None, argparse.Namespace]]:
+    raw_cases = getattr(args, "_bench_cases", None)
+    if not raw_cases:
+        return [(None, args)]
+    cli_dests: set[str] = getattr(args, "_cli_dests", set())
+    return [(name, _build_case_args(args, case_cfg, cli_dests)) for name, case_cfg in raw_cases]
+
+
 def _cmd_bench(args: argparse.Namespace) -> int:
-    rc, _, _ = _run_bench_for_commit(args.commit, args, print_summary=True)
-    return rc
+    if not args.commit:
+        print("Error: commit is required (pass as positional argument or in --config).", file=sys.stderr)
+        return 1
+    if args.runs <= 0:
+        print("Error: --runs must be a positive integer.", file=sys.stderr)
+        return 1
+
+    cases = _iter_cases(args)
+    if args.runs == 1 and len(cases) == 1 and cases[0][0] is None:
+        rc, _, _ = _run_bench_for_commit(args.commit, args, print_summary=True)
+        return rc
+
+    all_collected: list[dict[str, Any]] = []
+    commit_hash: str | None = None
+    for idx in range(1, args.runs + 1):
+        run_index = idx if args.runs > 1 else None
+        for case_name, case_args in cases:
+            if args.runs > 1 or case_name is not None:
+                prefix = f"[{case_name}] " if case_name else ""
+                print(f"=== {prefix}Benchmark run {idx}/{args.runs} for {args.commit} ===", file=sys.stderr)
+            rc, ch, col = _run_bench_for_commit(
+                args.commit, case_args, print_summary=False, run_index=run_index, case_name=case_name
+            )
+            if ch:
+                commit_hash = ch
+            if rc != 0 and not case_args.dry_run:
+                return rc
+            all_collected.extend(col)
+
+    if not args.dry_run and not args.no_wait and all_collected and commit_hash:
+        bench_base = os.path.abspath(os.path.expanduser(args.output))
+        summary_path = os.path.join(bench_base, commit_hash, "summary.json")
+        os.makedirs(os.path.dirname(summary_path), exist_ok=True)
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(all_collected, f, indent=2)
+        print()
+        try:
+            _print_bench_summary(all_collected, drop_reps=args.drop_reps)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    return 0
 
 
 def _resolve_merge_base_with_master(new_hash: str, repo_dir: str, repo_url: str, dry_run: bool) -> str:
@@ -1354,6 +1565,9 @@ def _resolve_merge_base_with_master(new_hash: str, repo_dir: str, repo_url: str,
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
+    if not args.commit:
+        print("Error: commit is required (pass as positional argument or in --config).", file=sys.stderr)
+        return 1
     try:
         new_hash, repo_dir, _ = _resolve_commit_and_prepare_repo(
             args.commit, args.repo_url, args.dir, args.dry_run
@@ -1371,19 +1585,55 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             print(f"Error finding merge-base with master: {exc}", file=sys.stderr)
             return 1
 
-    print(f"Comparing NEW {new_hash[:12]} vs BASE {baseline_ref[:12]}...", file=sys.stderr)
+    if args.runs <= 0:
+        print("Error: --runs must be a positive integer.", file=sys.stderr)
+        return 1
 
-    rc_new, resolved_new, new_collected = _run_bench_for_commit(new_hash, args, print_summary=False)
-    if rc_new != 0 and not args.dry_run:
-        return rc_new
+    print(f"Comparing NEW {new_hash[:12]} vs BASE {baseline_ref[:12]} ({args.runs} run(s))...", file=sys.stderr)
 
-    rc_base, resolved_base, base_collected = _run_bench_for_commit(baseline_ref, args, print_summary=False)
-    if rc_base != 0 and not args.dry_run:
-        return rc_base
+    new_collected: list[dict[str, Any]] = []
+    base_collected: list[dict[str, Any]] = []
+    resolved_new: str | None = new_hash
+    resolved_base: str | None = None
+
+    cases = _iter_cases(args)
+    for idx in range(1, args.runs + 1):
+        run_index = idx if args.runs > 1 else None
+        for case_name, case_args in cases:
+            if args.runs > 1 or case_name is not None:
+                prefix = f"[{case_name}] " if case_name else ""
+                print(f"=== {prefix}Interleaved run {idx}/{args.runs}: NEW {new_hash[:12]} ===", file=sys.stderr)
+            rc_new, r_new, col_new = _run_bench_for_commit(
+                new_hash, case_args, print_summary=False, run_index=run_index, case_name=case_name
+            )
+            if r_new:
+                resolved_new = r_new
+            if rc_new != 0 and not case_args.dry_run:
+                return rc_new
+            new_collected.extend(col_new)
+
+        for case_name, case_args in cases:
+            if args.runs > 1 or case_name is not None:
+                prefix = f"[{case_name}] " if case_name else ""
+                print(f"=== {prefix}Interleaved run {idx}/{args.runs}: BASE {baseline_ref[:12]} ===", file=sys.stderr)
+            rc_base, r_base, col_base = _run_bench_for_commit(
+                baseline_ref, case_args, print_summary=False, run_index=run_index, case_name=case_name
+            )
+            if r_base:
+                resolved_base = r_base
+            if rc_base != 0 and not case_args.dry_run:
+                return rc_base
+            base_collected.extend(col_base)
 
     if not args.dry_run and not args.no_wait and resolved_new and resolved_base:
         print()
-        _print_compare_summary(resolved_new, resolved_base, new_collected, base_collected)
+        try:
+            _print_compare_summary(
+                resolved_new, resolved_base, new_collected, base_collected, drop_reps=args.drop_reps
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
     return 0
 
@@ -1588,6 +1838,13 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Case-insensitive GPU DeviceName substring filter (repeatable; default: all GPU models).",
         )
         p.add_argument(
+            "-G",
+            "--exclude-gpu",
+            action="append",
+            default=None,
+            help="Case-insensitive GPU DeviceName substring to exclude (repeatable).",
+        )
+        p.add_argument(
             "-a",
             "--arch",
             action="append",
@@ -1691,6 +1948,29 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Re-run benchmarks even if cached bench.json results already exist.",
         )
         p.add_argument(
+            "--sleep",
+            type=float,
+            default=0,
+            help="Seconds to sleep inside the job before running llama-bench (default: 0).",
+        )
+        p.add_argument(
+            "--drop-reps",
+            type=int,
+            default=0,
+            help="Number of initial llama-bench repetitions to drop from evaluation (default: 0).",
+        )
+        p.add_argument(
+            "--runs",
+            type=int,
+            default=1,
+            help="Number of benchmark runs to execute (interleaved in compare; default: 1).",
+        )
+        p.add_argument(
+            "--config",
+            default=None,
+            help="Path to TOML or JSON config file with bench/compare options.",
+        )
+        p.add_argument(
             "--dry-run",
             action="store_true",
             help="Print generated submit descriptions and scripts without submitting.",
@@ -1702,7 +1982,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bench_parser.add_argument(
         "commit",
-        help="llama.cpp commit SHA, tag, or branch to benchmark.",
+        nargs="?",
+        default=None,
+        help="llama.cpp commit SHA, tag, or branch to benchmark (or set in --config).",
     )
     _add_bench_options(bench_parser)
 
@@ -1712,7 +1994,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     compare_parser.add_argument(
         "commit",
-        help="New llama.cpp commit SHA, tag, or branch to test.",
+        nargs="?",
+        default=None,
+        help="New llama.cpp commit SHA, tag, or branch to test (or set in --config).",
     )
     compare_parser.add_argument(
         "baseline",
@@ -1726,8 +2010,46 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", default=None)
+    pre_args, _ = pre_parser.parse_known_args(argv)
+
+    cfg: dict[str, Any] = {}
+    if pre_args.config is not None:
+        try:
+            cfg = _load_bench_config(pre_args.config)
+        except Exception as exc:
+            print(f"Error loading config {pre_args.config!r}: {exc}", file=sys.stderr)
+            return 1
+
     parser = _build_parser()
+    cli_dests: set[str] = set()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name in ("bench", "compare"):
+                if name in action.choices:
+                    subp = action.choices[name]
+                    for sub_act in subp._actions:
+                        if any(opt in raw_argv or any(a.startswith(f"{opt}=") for a in raw_argv) for opt in sub_act.option_strings):
+                            cli_dests.add(sub_act.dest)
+
+    if cfg:
+        scalar_cfg = {k: v for k, v in cfg.items() if k not in CONFIG_LIST_KEYS and k != "benchmarks"}
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for name in ("bench", "compare"):
+                    if name in action.choices:
+                        action.choices[name].set_defaults(**scalar_cfg)
+
     args = parser.parse_args(argv)
+    if cfg and args.command in ("bench", "compare"):
+        for key in CONFIG_LIST_KEYS:
+            if getattr(args, key, None) is None and key in cfg:
+                setattr(args, key, cfg[key])
+        if "benchmarks" in cfg:
+            args._bench_cases = cfg["benchmarks"]
+            args._cli_dests = cli_dests
 
     if args.command == "shell":
         return _cmd_shell(args)

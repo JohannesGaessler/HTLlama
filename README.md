@@ -70,14 +70,18 @@ Options:
 - `-m`, `--model <path>` — GGUF model path passed to `llama-bench` (repeatable; default: `/local/shared/llama_3-8b-q4_0.gguf`)
 - `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`, `rocm72`; repeatable, default: `cuda12` for CUDA `cc < 7.5`, `rocm72` for ROCm, `host` otherwise)
 - `-g`, `--gpu <substr>` — case-insensitive GPU `DeviceName` filter (repeatable; default: all GPU models)
+- `-G`, `--exclude-gpu <substr>` — case-insensitive GPU `DeviceName` substring to exclude (repeatable)
 - `-a`, `--arch <arch>` — GPU architecture filter/override (repeatable)
 - `--gpus <N>` — GPUs to request per job (default: `1`)
 - `-c`, `--cpus <N>` — CPU cores per job (default: `4`)
 - `--memory`, `--ram <size>` — RAM per job (default: matched GPU VRAM)
 - `-ngl`, `--n-gpu-layers <N>` — `-ngl` passed to `llama-bench`
 - `--bench-args <args>` — additional `llama-bench` arguments
+- `--sleep <seconds>` — seconds to sleep inside the job prior to running `llama-bench` (default: `0`)
+- `--drop-reps <N>` — initial `llama-bench` repetitions to drop from evaluation (default: `0`)
+- `--runs <N>` — number of benchmark runs (interleaved in `compare`, averaging runtimes before converting to t/s; default: `1`)
 - `-o`, `--output <dir>` — base output directory (default: `~/.local/share/htllama/bench`)
-- `-f`, `--force`, `--rerun` — re-run benchmarks even if cached `bench.json` results already exist
+- `--config <path>` — path to a TOML or JSON config file with `bench`/`compare` options (CLI flags override config values; supports `[benchmarks.<name>]` sections inheriting top-level defaults)
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--no-wait`, `--detach` — submit jobs and exit without waiting
 - `--dry-run` — print generated submit descriptions and scripts without submitting

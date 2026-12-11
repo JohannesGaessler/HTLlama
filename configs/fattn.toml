@@ -1,0 +1,18 @@
+sleep = 30
+runs = 2
+
+[benchmarks.fast]
+gpu = ["rtx 4090", "rtx 5090"]
+bench-args = "-p 512 -n 0 -ub '512,1-256*2' -r 10"
+drop-reps = 3
+
+[benchmarks.rtx_3090]
+gpu = ["rtx 3090"]
+bench-args = "-p 512 -n 0 -ub '512,1-256*2' -r 10"
+drop-reps = 3
+
+[benchmarks.slow]
+exclude-gpu = ["A16", "rtx 3090", "rtx 4090", "rtx 5090"]
+bench-args = "-p 512 -n 0 -ub '512,1-256*2' -r 3"
+drop-reps = 1
+
