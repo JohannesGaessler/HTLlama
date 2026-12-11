@@ -2,15 +2,19 @@
 """htllama - List HTCondor GPUs and launch interactive or llama.cpp workloads."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import math
 import os
 import re
 import shlex
+import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import urllib.request
 from typing import Any
@@ -833,6 +837,14 @@ def _cmd_build(args: argparse.Namespace) -> int:
     )
 
 
+_LOG_LOCK = threading.Lock()
+
+
+def _log(msg: str) -> None:
+    with _LOG_LOCK:
+        print(msg, file=sys.stderr)
+
+
 def _gpu_arch_for_record(gpu: dict[str, Any]) -> str | None:
     backend = gpu.get("backend")
     cap = gpu.get("capability")
@@ -852,22 +864,66 @@ def _gpu_arch_for_record(gpu: dict[str, Any]) -> str | None:
     return None
 
 
+GPU_NAME_STRIP = ("NVIDIA GeForce ", "Tesla ", "AMD Radeon ", "AMD Instinct ")
+GPU_NAME_REPLACE = (("8060S Graphics", "Strix Halo"),)
+
+
+def _pretty_gpu_name(gpu_name: str, arch: str = "") -> str:
+    pretty = gpu_name
+    for prefix in GPU_NAME_STRIP:
+        pretty = pretty.replace(prefix, "")
+    for old, new in GPU_NAME_REPLACE:
+        pretty = pretty.replace(old, new)
+    if arch:
+        return f"{pretty} ({arch})"
+    return pretty
+
+
+def _sort_gpu_group_key(group_key: tuple[str, str]) -> tuple[Any, ...]:
+    gpu_name, arch = group_key
+    arch_l = arch.lower()
+    name_l = gpu_name.lower()
+    if arch_l.startswith("cc") and arch_l[2:].isdigit():
+        return (0, 0, int(arch_l[2:]), arch_l, _pretty_gpu_name(gpu_name, arch))
+    if arch_l.startswith("gfx"):
+        try:
+            gfx_num = int(arch_l[3:], 16)
+            return (1, 0, gfx_num, arch_l, _pretty_gpu_name(gpu_name, arch))
+        except ValueError:
+            pass
+    if "nvidia" in name_l or "geforce" in name_l or "tesla" in name_l:
+        vendor_rank = 0
+    elif "amd" in name_l or "radeon" in name_l or "instinct" in name_l:
+        vendor_rank = 1
+    else:
+        vendor_rank = 2
+    return (vendor_rank, 1, 0, arch_l, _pretty_gpu_name(gpu_name, arch))
+
+
+def _sort_row_key(row_key: tuple[str, ...]) -> tuple[Any, ...]:
+    model, test_name, ubatch = row_key
+    ubatch_key: tuple[int, int | str] = (0, int(ubatch)) if ubatch.isdigit() else (1, ubatch)
+    return (model, test_name, ubatch_key)
+
+
 def _extract_bench_rows(
     collected: list[dict[str, Any]],
     drop_reps: int = 0,
-) -> tuple[bool, list[tuple[tuple[str, ...], float | None, float | None]]]:
-    """Aggregate benchmark rows across runs by averaging runtimes (ns) then converting to t/s."""
-    has_cases = any(entry.get("case") is not None for entry in collected)
-    agg: dict[tuple[str, ...], dict[str, Any]] = {}
-    ordered_keys: list[tuple[str, ...]] = []
+) -> list[tuple[tuple[str, str], tuple[str, ...], float | None, float | None, list[float]]]:
+    """Aggregate benchmark rows across runs using median runtime (ns) converted to t/s.
+
+    Returns [((gpu_name, arch), (model, test_name, ubatch), median_ts, None, samples_ts), ...].
+    """
+    agg: dict[tuple[tuple[str, str], tuple[str, ...]], dict[str, Any]] = {}
+    ordered_keys: list[tuple[tuple[str, str], tuple[str, ...]]] = []
 
     for entry in collected:
-        case_name = entry.get("case")
         stack = entry["stack"]
-        arch = entry["arch"]
+        arch = str(entry.get("arch") or "")
         gpu_name = entry["gpu_name"]
         for row in entry["rows"]:
             model = str(row.get("model_type") or os.path.basename(row.get("model_filename", "-")))
+            ubatch = str(row.get("n_ubatch") if row.get("n_ubatch") is not None else "-")
             n_prompt = int(row.get("n_prompt", 0) or 0)
             n_gen = int(row.get("n_gen", 0) or 0)
             n_tokens = n_prompt + n_gen
@@ -878,13 +934,12 @@ def _extract_bench_rows(
             else:
                 test_name = f"pp{n_prompt}/tg{n_gen}"
 
-            if has_cases:
-                key: tuple[str, ...] = (str(case_name or "-"), stack, arch, gpu_name, model, test_name)
-            else:
-                key = (stack, arch, gpu_name, model, test_name)
-            if key not in agg:
-                ordered_keys.append(key)
-                agg[key] = {"n_tokens": n_tokens, "samples_ns": [], "fallback_ts": []}
+            group_key = (gpu_name, arch)
+            row_key: tuple[str, ...] = (model, test_name, ubatch)
+            full_key = (group_key, row_key)
+            if full_key not in agg:
+                ordered_keys.append(full_key)
+                agg[full_key] = {"n_tokens": n_tokens, "samples_ns": [], "fallback_ts": []}
 
             raw_samples = row.get("samples_ns")
             if isinstance(raw_samples, list) and raw_samples:
@@ -894,37 +949,34 @@ def _extract_bench_rows(
                         f"--drop-reps {drop_reps} leaves no samples for {stack}/{gpu_name}/{test_name} "
                         f"(only {len(raw_samples)} repetitions recorded)."
                     )
-                agg[key]["samples_ns"].extend(float(x) for x in kept)
+                agg[full_key]["samples_ns"].extend(float(x) for x in kept)
             else:
                 avg_ts = row.get("avg_ts")
                 if isinstance(avg_ts, (int, float)) and avg_ts > 0:
                     if n_tokens > 0:
-                        agg[key]["samples_ns"].append((n_tokens * 1e9) / float(avg_ts))
+                        agg[full_key]["samples_ns"].append((n_tokens * 1e9) / float(avg_ts))
                     else:
-                        agg[key]["fallback_ts"].append(float(avg_ts))
+                        agg[full_key]["fallback_ts"].append(float(avg_ts))
 
-    extracted: list[tuple[tuple[str, ...], float | None, float | None]] = []
-    for key in ordered_keys:
-        bucket = agg[key]
+    ordered_keys.sort(key=lambda fk: (_sort_gpu_group_key(fk[0]), _sort_row_key(fk[1])))
+
+    extracted: list[tuple[tuple[str, str], tuple[str, ...], float | None, float | None, list[float]]] = []
+    for full_key in ordered_keys:
+        group_key, row_key = full_key
+        bucket = agg[full_key]
         samples_ns: list[float] = bucket["samples_ns"]
         n_tokens: int = bucket["n_tokens"]
         if samples_ns and n_tokens > 0:
-            mean_ns = sum(samples_ns) / len(samples_ns)
-            avg_ts = (n_tokens * 1e9) / mean_ns
-            if len(samples_ns) > 1:
-                samples_ts = [(n_tokens * 1e9) / ns for ns in samples_ns]
-                mean_ts = sum(samples_ts) / len(samples_ts)
-                var_ts = sum((t - mean_ts) ** 2 for t in samples_ts) / (len(samples_ts) - 1)
-                std_ts: float | None = math.sqrt(var_ts)
-            else:
-                std_ts = None
-            extracted.append((key, avg_ts, std_ts))
+            median_ns = statistics.median(samples_ns)
+            median_ts = (n_tokens * 1e9) / median_ns
+            samples_ts = [(n_tokens * 1e9) / ns for ns in samples_ns]
+            extracted.append((group_key, row_key, median_ts, None, samples_ts))
         elif bucket["fallback_ts"]:
-            fb = bucket["fallback_ts"]
-            extracted.append((key, sum(fb) / len(fb), None))
+            fb = [float(x) for x in bucket["fallback_ts"]]
+            extracted.append((group_key, row_key, statistics.median(fb), None, fb))
         else:
-            extracted.append((key, None, None))
-    return has_cases, extracted
+            extracted.append((group_key, row_key, None, None, []))
+    return extracted
 
 
 def _format_ts(avg_ts: float | None, stddev_ts: float | None) -> str:
@@ -935,28 +987,50 @@ def _format_ts(avg_ts: float | None, stddev_ts: float | None) -> str:
     return f"{avg_ts:.2f}"
 
 
-def _print_bench_summary(results: list[dict[str, Any]], drop_reps: int = 0) -> None:
+def _print_grouped_table(title: str, headers: list[str], rows: list[list[str]]) -> None:
+    print(f"### {title}")
+    print()
+    widths = [max(len(h), *(len(r[i]) for r in rows), 3) for i, h in enumerate(headers)]
+
+    def _fmt_row(vals: list[str]) -> str:
+        return "| " + " | ".join(f"{v:<{widths[i]}}" for i, v in enumerate(vals)) + " |"
+
+    print(_fmt_row(headers))
+    print(_fmt_row(["-" * w for w in widths]))
+    for row in rows:
+        print(_fmt_row(row))
+
+
+def _print_bench_summary(
+    results: list[dict[str, Any]],
+    drop_reps: int = 0,
+    per_sample: bool = False,
+) -> None:
     if not results:
         print("No benchmark results collected.")
         return
 
-    has_cases, extracted = _extract_bench_rows(results, drop_reps=drop_reps)
-    headers = ["CASE", "STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"] if has_cases else ["STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"]
-    rows: list[list[str]] = [
-        [*key, _format_ts(avg_ts, stddev_ts)]
-        for key, avg_ts, stddev_ts in extracted
-    ]
-
-    if not rows:
+    extracted = _extract_bench_rows(results, drop_reps=drop_reps)
+    if not extracted:
         print("Benchmark JSON files contained no test rows.")
         return
 
-    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
-    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
-    print(fmt.format(*headers))
-    print(fmt.format(*("-" * w for w in widths)))
-    for row in rows:
-        print(fmt.format(*row))
+    headers = ["Model", "Test", "Batch size", "Sample", "t/s"] if per_sample else ["Model", "Test", "Batch size", "t/s"]
+    groups: dict[tuple[str, str], list[list[str]]] = {}
+    for group_key, row_key, avg_ts, stddev_ts, samples_ts in extracted:
+        if per_sample:
+            if samples_ts:
+                for idx, val in enumerate(samples_ts, start=1):
+                    groups.setdefault(group_key, []).append([*row_key, str(idx), _format_ts(val, None)])
+            else:
+                groups.setdefault(group_key, []).append([*row_key, "-", "-"])
+        else:
+            groups.setdefault(group_key, []).append([*row_key, _format_ts(avg_ts, stddev_ts)])
+
+    for idx, (group_key, rows) in enumerate(sorted(groups.items(), key=lambda item: _sort_gpu_group_key(item[0]))):
+        if idx > 0:
+            print()
+        _print_grouped_table(_pretty_gpu_name(*group_key), headers, rows)
 
 
 def _print_compare_summary(
@@ -965,61 +1039,602 @@ def _print_compare_summary(
     new_collected: list[dict[str, Any]],
     base_collected: list[dict[str, Any]],
     drop_reps: int = 0,
+    per_sample: bool = False,
 ) -> None:
-    has_cases_new, new_extracted = _extract_bench_rows(new_collected, drop_reps=drop_reps)
-    has_cases_base, base_extracted = _extract_bench_rows(base_collected, drop_reps=drop_reps)
-    has_cases = has_cases_new or has_cases_base
+    new_extracted = _extract_bench_rows(new_collected, drop_reps=drop_reps)
+    base_extracted = _extract_bench_rows(base_collected, drop_reps=drop_reps)
 
-    new_map: dict[tuple[str, ...], tuple[float | None, float | None]] = {}
-    ordered_keys: list[tuple[str, ...]] = []
-    for key, avg_ts, std_ts in new_extracted:
-        if has_cases and not has_cases_new:
-            key = ("-", *key)
-        if key not in new_map:
-            ordered_keys.append(key)
-        new_map[key] = (avg_ts, std_ts)
+    new_map: dict[tuple[tuple[str, str], tuple[str, ...]], tuple[float | None, float | None, list[float]]] = {}
+    ordered_keys: list[tuple[tuple[str, str], tuple[str, ...]]] = []
+    for group_key, row_key, avg_ts, std_ts, samples_ts in new_extracted:
+        fk = (group_key, row_key)
+        if fk not in new_map:
+            ordered_keys.append(fk)
+        new_map[fk] = (avg_ts, std_ts, samples_ts)
 
-    base_map: dict[tuple[str, ...], tuple[float | None, float | None]] = {}
-    for key, avg_ts, std_ts in base_extracted:
-        if has_cases and not has_cases_base:
-            key = ("-", *key)
-        if key not in new_map and key not in base_map:
-            ordered_keys.append(key)
-        base_map[key] = (avg_ts, std_ts)
+    base_map: dict[tuple[tuple[str, str], tuple[str, ...]], tuple[float | None, float | None, list[float]]] = {}
+    for group_key, row_key, avg_ts, std_ts, samples_ts in base_extracted:
+        fk = (group_key, row_key)
+        if fk not in new_map and fk not in base_map:
+            ordered_keys.append(fk)
+        base_map[fk] = (avg_ts, std_ts, samples_ts)
 
     if not ordered_keys:
         print("No benchmark results to compare.")
         return
 
-    prefix_headers = ["CASE", "STACK", "ARCH", "GPU", "MODEL", "TEST"] if has_cases else ["STACK", "ARCH", "GPU", "MODEL", "TEST"]
+    ordered_keys.sort(key=lambda fk: (_sort_gpu_group_key(fk[0]), _sort_row_key(fk[1])))
+
+    prefix_headers = ["Model", "Test", "Batch size", "Sample"] if per_sample else ["Model", "Test", "Batch size"]
     headers = [
         *prefix_headers,
-        f"BASE ({base_hash[:8]})",
-        f"NEW ({new_hash[:8]})",
-        "DIFF",
+        f"Base ({base_hash[:8]})",
+        f"Compare ({new_hash[:8]})",
+        "Diff",
     ]
-    rows: list[list[str]] = []
-    for key in ordered_keys:
-        base_avg, base_std = base_map.get(key, (None, None))
-        new_avg, new_std = new_map.get(key, (None, None))
-        if base_avg is not None and new_avg is not None and base_avg > 0:
-            pct = ((new_avg - base_avg) / base_avg) * 100.0
-            diff_str = f"{pct:+.2f}%"
+    groups: dict[tuple[str, str], list[list[str]]] = {}
+    for fk in ordered_keys:
+        group_key, row_key = fk
+        base_avg, base_std, base_samples = base_map.get(fk, (None, None, []))
+        new_avg, new_std, new_samples = new_map.get(fk, (None, None, []))
+        if per_sample:
+            n_samples = max(len(base_samples), len(new_samples))
+            if n_samples == 0:
+                groups.setdefault(group_key, []).append([*row_key, "-", "-", "-", "-"])
+            else:
+                for i in range(n_samples):
+                    b_val = base_samples[i] if i < len(base_samples) else None
+                    n_val = new_samples[i] if i < len(new_samples) else None
+                    if b_val is not None and n_val is not None and b_val > 0:
+                        pct = ((n_val - b_val) / b_val) * 100.0
+                        diff_str = f"{pct:+.2f}%"
+                    else:
+                        diff_str = "-"
+                    groups.setdefault(group_key, []).append([
+                        *row_key,
+                        str(i + 1),
+                        _format_ts(b_val, None),
+                        _format_ts(n_val, None),
+                        diff_str,
+                    ])
         else:
-            diff_str = "-"
-        rows.append([
-            *key,
-            _format_ts(base_avg, base_std),
-            _format_ts(new_avg, new_std),
-            diff_str,
-        ])
+            if base_avg is not None and new_avg is not None and base_avg > 0:
+                pct = ((new_avg - base_avg) / base_avg) * 100.0
+                diff_str = f"{pct:+.2f}%"
+            else:
+                diff_str = "-"
+            groups.setdefault(group_key, []).append([
+                *row_key,
+                _format_ts(base_avg, base_std),
+                _format_ts(new_avg, new_std),
+                diff_str,
+            ])
 
-    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
-    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
-    print(fmt.format(*headers))
-    print(fmt.format(*("-" * w for w in widths)))
-    for row in rows:
-        print(fmt.format(*row))
+    for idx, (group_key, rows) in enumerate(sorted(groups.items(), key=lambda item: _sort_gpu_group_key(item[0]))):
+        if idx > 0:
+            print()
+        _print_grouped_table(_pretty_gpu_name(*group_key), headers, rows)
+
+
+def _submit_and_wait_single_bench(
+    item: dict[str, Any],
+    build_events: dict[tuple[str, str, str], tuple[threading.Event, list[int]]],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Wait for the required build (if any), submit one bench job, wait, and parse JSON."""
+    commit_hash = item["commit_hash"]
+    stack = item["stack"]
+    arch = item["arch"]
+    gpu_name = item["gpu_name"]
+    run_name = item["run_name"]
+    label = item["label"]
+    dest_json = item["dest_json"]
+    out_dir = item["out_dir"]
+    log_path = item["log_path"]
+    out_path = item["out_path"]
+    err_path = item["err_path"]
+
+    ev_entry = build_events.get((commit_hash, stack, arch))
+    if ev_entry is not None:
+        ev, rc_box = ev_entry
+        ev.wait()
+        if rc_box[0] != 0 or not os.path.isfile(item["binary_path"]):
+            _log(f"[{label}] Skipping benchmark because build {stack}-{arch} ({commit_hash[:12]}) failed.")
+            return True, None
+
+    os.makedirs(item["job_dir"], exist_ok=True)
+    for stale in (log_path, out_path, err_path, dest_json):
+        if os.path.exists(stale):
+            os.unlink(stale)
+
+    with open(item["script_path"], "w", encoding="utf-8") as f:
+        f.write(item["script_content"])
+    os.chmod(item["script_path"], 0o755)
+
+    with open(item["submit_path"], "w", encoding="utf-8") as f:
+        f.write(item["submit_content"])
+
+    cmd = ["condor_submit"]
+    if item["pool"]:
+        cmd.extend(["-pool", item["pool"]])
+    cmd.append(item["submit_path"])
+
+    _log(
+        f"Submitting bench job for {commit_hash[:12]} on {gpu_name!r} "
+        f"({label}, {item['gpus']} GPU, {item['cpus']} CPUs, {item['request_memory_mb']} MiB RAM)..."
+    )
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        _log(f"Error submitting bench job for {label!r}: {res.stderr.strip() or res.stdout.strip()}")
+        return True, None
+    if res.stdout.strip():
+        _log(f"  [{label}] {res.stdout.strip()}")
+
+    wait_proc = subprocess.run(["condor_wait", log_path], stdout=subprocess.DEVNULL)
+    exit_code = _job_exit_code_from_log(log_path)
+    staged_json = os.path.join(out_dir, "bench.json")
+    if os.path.isfile(staged_json):
+        os.replace(staged_json, dest_json)
+    if os.path.isdir(out_dir):
+        try:
+            os.rmdir(out_dir)
+        except OSError:
+            pass
+
+    if wait_proc.returncode != 0 or (exit_code is not None and exit_code != 0) or not os.path.isfile(dest_json):
+        _log(
+            f"[{label}] FAILED (exit_code={exit_code}). "
+            f"Check {err_path} and {out_path}."
+        )
+        return True, None
+
+    try:
+        with open(dest_json, "r", encoding="utf-8") as f:
+            rows = json.load(f)
+        if not isinstance(rows, list):
+            rows = [rows]
+        entry: dict[str, Any] = {
+            "stack": stack,
+            "arch": arch,
+            "gpu_name": gpu_name,
+            "json_path": dest_json,
+            "rows": rows,
+        }
+        if item["case_name"] is not None:
+            entry["case"] = item["case_name"]
+        _log(f"[{label}] OK -> {dest_json}")
+        return False, entry
+    except Exception as exc:
+        _log(f"[{label}] FAILED to parse {dest_json}: {exc}")
+        return True, None
+
+
+def _start_parallel_builds(
+    needed_builds_by_commit: dict[str, dict[tuple[str, str, str], dict[str, Any]]],
+    repo_dir: str,
+    local_repo_basename: str,
+    repo_url: str,
+) -> tuple[dict[tuple[str, str, str], tuple[threading.Event, list[int]]], threading.Thread]:
+    """Start building all missing binaries in a coordinator thread, signaling per-target events as each finishes."""
+    build_events: dict[tuple[str, str, str], tuple[threading.Event, list[int]]] = {}
+    for commit_hash, targets in needed_builds_by_commit.items():
+        for stack, _, arch in targets:
+            build_events[(commit_hash, stack, arch)] = (threading.Event(), [1])
+
+    def _coordinator() -> None:
+        try:
+            for commit_hash, targets in needed_builds_by_commit.items():
+                try:
+                    _checkout_local_repo(repo_dir, commit_hash, repo_url)
+                except Exception as exc:
+                    _log(f"Error checking out {commit_hash[:12]} in {repo_dir}: {exc}")
+                    for stack, _, arch in targets:
+                        ev, rc_box = build_events[(commit_hash, stack, arch)]
+                        rc_box[0] = 1
+                        ev.set()
+                    continue
+
+                wait_threads: list[threading.Thread] = []
+                for (stack, backend, arch), cfg in targets.items():
+                    target_name = f"{stack}-{arch}"
+                    output_base = cfg["output_base"]
+                    cpus = cfg["cpus"]
+                    request_memory_mb = cfg["request_memory_mb"]
+                    ccache_dir = cfg["ccache_dir"]
+                    cmake_args = cfg["cmake_args"]
+                    pool = cfg["pool"]
+
+                    stack_dir = os.path.join(output_base, commit_hash, target_name)
+                    dest_binary = os.path.join(stack_dir, "llama-bench")
+                    out_dir = os.path.join(stack_dir, "out")
+                    script_path = os.path.join(stack_dir, "build.sh")
+                    submit_path = os.path.join(stack_dir, "build.sub")
+                    log_path = os.path.join(stack_dir, "build.log")
+                    out_path = os.path.join(stack_dir, "build.out")
+                    err_path = os.path.join(stack_dir, "build.err")
+
+                    script_content = _generate_build_script(
+                        commit=commit_hash,
+                        stack=stack,
+                        backend=backend,
+                        arch=arch,
+                        cpus=cpus,
+                        local_repo_basename=local_repo_basename,
+                        ccache_dir=ccache_dir,
+                        extra_cmake_args=cmake_args,
+                    )
+
+                    submit_lines: list[str] = []
+                    if stack in DOCKER_STACKS:
+                        submit_lines.extend([
+                            "universe = docker",
+                            f"docker_image = {DOCKER_STACKS[stack]}",
+                        ])
+                    submit_lines.extend([
+                        f"executable = {script_path}",
+                        "should_transfer_files = YES",
+                        "when_to_transfer_output = ON_EXIT",
+                        f"transfer_input_files = {repo_dir}",
+                        "transfer_output_files = out",
+                        f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
+                        f"output = {out_path}",
+                        f"error = {err_path}",
+                        f"log = {log_path}",
+                        f"request_cpus = {cpus}",
+                        f"request_memory = {request_memory_mb}",
+                        "request_disk = 10G",
+                        "queue",
+                    ])
+                    submit_content = "\n".join(submit_lines) + "\n"
+
+                    os.makedirs(stack_dir, exist_ok=True)
+                    for stale in (log_path, out_path, err_path, dest_binary):
+                        if os.path.exists(stale):
+                            os.unlink(stale)
+
+                    with open(script_path, "w", encoding="utf-8") as f:
+                        f.write(script_content)
+                    os.chmod(script_path, 0o755)
+
+                    with open(submit_path, "w", encoding="utf-8") as f:
+                        f.write(submit_content)
+
+                    cmd = ["condor_submit"]
+                    if pool:
+                        cmd.extend(["-pool", pool])
+                    cmd.append(submit_path)
+
+                    _log(
+                        f"Submitting build job for {commit_hash[:12]} on {target_name!r} "
+                        f"({backend} {arch}, {cpus} CPUs, {request_memory_mb} MiB RAM)..."
+                    )
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    ev, rc_box = build_events[(commit_hash, stack, arch)]
+                    if res.returncode != 0:
+                        _log(
+                            f"Error submitting job for {target_name!r}: "
+                            f"{res.stderr.strip() or res.stdout.strip()}"
+                        )
+                        rc_box[0] = 1
+                        ev.set()
+                        continue
+                    if res.stdout.strip():
+                        _log(f"  [{target_name}] {res.stdout.strip()}")
+
+                    def _wait_one(
+                        l_path: str = log_path,
+                        o_dir: str = out_dir,
+                        d_bin: str = dest_binary,
+                        e_path: str = err_path,
+                        out_p: str = out_path,
+                        t_name: str = target_name,
+                        c_hash: str = commit_hash,
+                        event: threading.Event = ev,
+                        box: list[int] = rc_box,
+                    ) -> None:
+                        try:
+                            w_rc = subprocess.run(["condor_wait", l_path], stdout=subprocess.DEVNULL).returncode
+                            e_code = _job_exit_code_from_log(l_path)
+                            staged = os.path.join(o_dir, "llama-bench")
+                            if os.path.isfile(staged):
+                                os.replace(staged, d_bin)
+                            if os.path.isdir(o_dir):
+                                try:
+                                    os.rmdir(o_dir)
+                                except OSError:
+                                    pass
+                            if w_rc != 0 or (e_code is not None and e_code != 0) or not os.path.isfile(d_bin):
+                                box[0] = 1
+                                _log(
+                                    f"[{t_name} @ {c_hash[:12]}] FAILED (exit_code={e_code}). "
+                                    f"Check {e_path} and {out_p}."
+                                )
+                            else:
+                                box[0] = 0
+                                _log(f"[{t_name} @ {c_hash[:12]}] OK -> {d_bin}")
+                        finally:
+                            event.set()
+
+                    t = threading.Thread(target=_wait_one, daemon=True)
+                    t.start()
+                    wait_threads.append(t)
+
+                for t in wait_threads:
+                    t.join()
+        finally:
+            for ev, _ in build_events.values():
+                ev.set()
+
+    coord_thread = threading.Thread(target=_coordinator, daemon=True)
+    coord_thread.start()
+    return build_events, coord_thread
+
+
+def _prepare_bench_plan(
+    commit_hash: str,
+    args: argparse.Namespace,
+    run_index: int | None = None,
+    case_name: str | None = None,
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], dict[tuple[str, str, str], dict[str, Any]]]:
+    """Plan benchmark items for one (commit_hash, case_name, run_index), checking caches."""
+    if args.cpus <= 0:
+        print("Error: --cpus must be a positive integer.", file=sys.stderr)
+        return 1, [], [], {}
+    if args.gpus <= 0:
+        print("Error: --gpus must be a positive integer.", file=sys.stderr)
+        return 1, [], [], {}
+    if args.build_cpus <= 0:
+        print("Error: --build-cpus must be a positive integer.", file=sys.stderr)
+        return 1, [], [], {}
+    if args.sleep < 0:
+        print("Error: --sleep must be non-negative.", file=sys.stderr)
+        return 1, [], [], {}
+    if args.drop_reps < 0:
+        print("Error: --drop-reps must be non-negative.", file=sys.stderr)
+        return 1, [], [], {}
+    if args.runs <= 0:
+        print("Error: --runs must be a positive integer.", file=sys.stderr)
+        return 1, [], [], {}
+
+    try:
+        build_memory_mb = _parse_memory_mb(args.build_memory)
+        bench_memory_override = _parse_memory_mb(args.memory) if args.memory is not None else None
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1, [], [], {}
+
+    explicit_stacks = list(dict.fromkeys(args.stack)) if args.stack else None
+    builds_base = os.path.abspath(os.path.expanduser(args.builds_dir))
+    bench_base = os.path.abspath(os.path.expanduser(args.output))
+
+    arch_filter: set[tuple[str, str]] | None = None
+    if args.arch:
+        try:
+            arch_filter = set(_parse_arch_spec(a) for a in args.arch)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1, [], [], {}
+
+    try:
+        all_gpus = query_gpus(pool=args.pool, include_unavailable=True)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1, [], [], {}
+
+    if args.gpu:
+        needles = [p.lower() for p in args.gpu]
+        all_gpus = [g for g in all_gpus if any(n in g["name"].lower() for n in needles)]
+    if args.exclude_gpu:
+        ex_needles = [p.lower() for p in args.exclude_gpu]
+        all_gpus = [g for g in all_gpus if not any(ex in g["name"].lower() for ex in ex_needles)]
+
+    unique_gpus: list[dict[str, Any]] = []
+    seen_gpu_keys: set[tuple[str, str, str]] = set()
+    for g in all_gpus:
+        arch = _gpu_arch_for_record(g)
+        if arch is None:
+            continue
+        if arch_filter is not None and (g["backend"], arch) not in arch_filter:
+            continue
+        key = (g["name"], g["backend"], arch)
+        if key not in seen_gpu_keys:
+            seen_gpu_keys.add(key)
+            unique_gpus.append({**g, "arch": arch})
+
+    if not unique_gpus:
+        print("Error: no matching GPUs found in HTCondor.", file=sys.stderr)
+        return 1, [], [], {}
+
+    pair_candidates: list[tuple[str, dict[str, Any]]] = []
+    if explicit_stacks is None:
+        for gpu in unique_gpus:
+            stack = _default_stack_for_target(gpu["backend"], gpu["arch"])
+            pair_candidates.append((stack, gpu))
+    else:
+        for stack in explicit_stacks:
+            for gpu in unique_gpus:
+                backend = gpu["backend"]
+                arch = gpu["arch"]
+                if stack in DOCKER_STACKS and DOCKER_STACK_BACKENDS[stack] != backend:
+                    continue
+                if stack == "cuda11" and arch_filter is None and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
+                    continue
+                pair_candidates.append((stack, gpu))
+
+    if not pair_candidates:
+        print("Error: no matching stack/GPU pairs to benchmark.", file=sys.stderr)
+        return 1, [], [], {}
+
+    models = args.model if args.model else [DEFAULT_BENCH_MODEL]
+    bench_cmd_parts = ["./llama-bench", "-o", "json"]
+    for m in models:
+        bench_cmd_parts.extend(["-m", shlex.quote(os.path.expanduser(m))])
+    if args.ngl is not None:
+        bench_cmd_parts.extend(["-ngl", str(args.ngl)])
+    if args.bench_args:
+        bench_cmd_parts.append(args.bench_args.strip())
+    bench_cmd_line = " ".join(bench_cmd_parts) + " > out/bench.json"
+
+    cached_collected: list[dict[str, Any]] = []
+    pending_items: list[dict[str, Any]] = []
+    needed_builds: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for stack, gpu in pair_candidates:
+        backend = gpu["backend"]
+        arch = gpu["arch"]
+        gpu_name = gpu["name"]
+        gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
+        run_name = f"{stack}-{arch}-{gpu_slug}"
+        case_parts = [case_name, run_name] if case_name else [run_name]
+        if run_index is not None:
+            job_dir = os.path.join(bench_base, commit_hash, *case_parts, f"run_{run_index}")
+        else:
+            job_dir = os.path.join(bench_base, commit_hash, *case_parts)
+        dest_json = os.path.join(job_dir, "bench.json")
+        label = f"{case_name}/{run_name}" if case_name else run_name
+        if run_index is not None:
+            label = f"{label}#run_{run_index}"
+
+        if not args.force and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
+            try:
+                with open(dest_json, "r", encoding="utf-8") as f:
+                    rows = json.load(f)
+                if not isinstance(rows, list):
+                    rows = [rows]
+                if rows:
+                    _log(f"Using cached result for {label}: {dest_json}")
+                    entry: dict[str, Any] = {
+                        "stack": stack,
+                        "arch": arch,
+                        "gpu_name": gpu_name,
+                        "json_path": dest_json,
+                        "rows": rows,
+                    }
+                    if case_name is not None:
+                        entry["case"] = case_name
+                    cached_collected.append(entry)
+                    continue
+            except Exception:
+                pass
+
+        binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
+        if not os.path.isfile(binary_path):
+            needed_builds[(stack, backend, arch)] = {
+                "output_base": builds_base,
+                "cpus": args.build_cpus,
+                "request_memory_mb": build_memory_mb,
+                "ccache_dir": args.ccache_dir,
+                "cmake_args": args.cmake_args,
+                "pool": args.pool,
+            }
+
+        out_dir = os.path.join(job_dir, "out")
+        script_path = os.path.join(job_dir, "bench.sh")
+        submit_path = os.path.join(job_dir, "bench.sub")
+        log_path = os.path.join(job_dir, "bench.log")
+        out_path = os.path.join(job_dir, "bench.out")
+        err_path = os.path.join(job_dir, "bench.err")
+
+        if bench_memory_override is not None:
+            request_memory_mb = bench_memory_override
+        elif isinstance(gpu.get("memory_mb"), (int, float)):
+            request_memory_mb = int(gpu["memory_mb"]) * args.gpus
+        else:
+            request_memory_mb = 16384
+
+        script_lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            "export PATH",
+            "",
+            "mkdir -p out",
+            '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
+            '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
+        ]
+        run_cmd_line = bench_cmd_line
+        if backend == "ROCm":
+            escaped_name = gpu_name.replace("\\", "\\\\").replace("|", "\\|")
+            script_lines.extend([
+                "chmod +x ./llama-bench",
+                'if [ -z "${ROCR_VISIBLE_DEVICES:-}" ] && [ -x /usr/local/libexec/htcondor-gpu-wrapper ]; then',
+                f'    RUN_CMD="/usr/local/libexec/htcondor-gpu-wrapper {bench_cmd_line}"',
+                "else",
+                f'    RUN_CMD="{bench_cmd_line}"',
+                '    if [ -z "${ROCR_VISIBLE_DEVICES:-}" ]; then',
+                "        unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES || true",
+                f'        HIP_IDX=$(./llama-bench --list-devices 2>/dev/null | sed -n "s|^[[:space:]]*ROCm\\([0-9][0-9]*\\): {escaped_name}.*|\\1|p" | head -n 1 || true)',
+                '        if [ -n "$HIP_IDX" ]; then export HIP_VISIBLE_DEVICES="$HIP_IDX"; fi',
+                "    fi",
+                "fi",
+            ])
+            run_cmd_line = 'eval "$RUN_CMD"'
+        script_lines.extend([
+            "chmod +x ./llama-bench",
+            f'echo "=== htllama bench: stack={stack} arch={arch} gpu={gpu_name} commit={commit_hash} ==="',
+            'echo "Host: $(hostname) | Workdir: $(pwd)"',
+        ])
+        if args.sleep > 0:
+            sleep_arg = int(args.sleep) if float(args.sleep).is_integer() else args.sleep
+            script_lines.append(f"sleep {sleep_arg}")
+        script_lines.extend([
+            run_cmd_line,
+            "",
+        ])
+        script_content = "\n".join(script_lines)
+
+        submit_lines: list[str] = []
+        if stack in DOCKER_STACKS:
+            submit_lines.extend([
+                "universe = docker",
+                f"docker_image = {DOCKER_STACKS[stack]}",
+            ])
+        submit_lines.extend([
+            f"executable = {script_path}",
+            "should_transfer_files = YES",
+            "when_to_transfer_output = ON_EXIT",
+            f"transfer_input_files = {binary_path}",
+            "transfer_output_files = out",
+            f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
+            f"output = {out_path}",
+            f"error = {err_path}",
+            f"log = {log_path}",
+            f"request_gpus = {args.gpus}",
+            f'require_gpus = DeviceName == "{_classad_escape(gpu_name)}"',
+            f"request_cpus = {args.cpus}",
+            f"request_memory = {request_memory_mb}",
+            "queue",
+        ])
+        submit_content = "\n".join(submit_lines) + "\n"
+
+        pending_items.append({
+            "commit_hash": commit_hash,
+            "case_name": case_name,
+            "run_name": run_name,
+            "run_index": run_index,
+            "label": label,
+            "stack": stack,
+            "backend": backend,
+            "arch": arch,
+            "gpu_name": gpu_name,
+            "gpus": args.gpus,
+            "cpus": args.cpus,
+            "request_memory_mb": request_memory_mb,
+            "sleep": args.sleep,
+            "bench_cmd_args": " ".join(bench_cmd_parts[1:]),
+            "pool": args.pool,
+            "binary_path": binary_path,
+            "job_dir": job_dir,
+            "out_dir": out_dir,
+            "dest_json": dest_json,
+            "script_path": script_path,
+            "submit_path": submit_path,
+            "log_path": log_path,
+            "out_path": out_path,
+            "err_path": err_path,
+            "script_content": script_content,
+            "submit_content": submit_content,
+        })
+
+    return 0, cached_collected, pending_items, needed_builds
 
 
 def _run_bench_for_commit(
@@ -1411,7 +2026,7 @@ def _run_bench_for_commit(
     if collected and print_summary:
         print()
         try:
-            _print_bench_summary(collected, drop_reps=args.drop_reps)
+            _print_bench_summary(collected, drop_reps=args.drop_reps, per_sample=args.samples)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1, commit_hash, collected
@@ -1501,28 +2116,86 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         return 1
 
     cases = _iter_cases(args)
-    if args.runs == 1 and len(cases) == 1 and cases[0][0] is None:
-        rc, _, _ = _run_bench_for_commit(args.commit, args, print_summary=True)
-        return rc
+    if args.dry_run or args.no_wait:
+        all_collected: list[dict[str, Any]] = []
+        commit_hash: str | None = None
+        for idx in range(1, args.runs + 1):
+            run_index = idx if args.runs > 1 else None
+            for case_name, case_args in cases:
+                if args.runs > 1 or case_name is not None:
+                    prefix = f"[{case_name}] " if case_name else ""
+                    print(f"=== {prefix}Benchmark run {idx}/{args.runs} for {args.commit} ===", file=sys.stderr)
+                rc, ch, col = _run_bench_for_commit(
+                    args.commit, case_args, print_summary=False, run_index=run_index, case_name=case_name
+                )
+                if ch:
+                    commit_hash = ch
+                if rc != 0 and not case_args.dry_run:
+                    return rc
+                all_collected.extend(col)
+        return 0
 
-    all_collected: list[dict[str, Any]] = []
-    commit_hash: str | None = None
+    try:
+        commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            args.commit, args.repo_url, args.dir, False
+        )
+    except Exception as exc:
+        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
+        return 1
+
+    all_cached: list[dict[str, Any]] = []
+    gpu_queues: dict[str, list[dict[str, Any]]] = {}
+    needed_builds: dict[tuple[str, str, str], dict[str, Any]] = {}
+
     for idx in range(1, args.runs + 1):
         run_index = idx if args.runs > 1 else None
         for case_name, case_args in cases:
-            if args.runs > 1 or case_name is not None:
-                prefix = f"[{case_name}] " if case_name else ""
-                print(f"=== {prefix}Benchmark run {idx}/{args.runs} for {args.commit} ===", file=sys.stderr)
-            rc, ch, col = _run_bench_for_commit(
-                args.commit, case_args, print_summary=False, run_index=run_index, case_name=case_name
+            rc, cached, pending, builds = _prepare_bench_plan(
+                commit_hash, case_args, run_index=run_index, case_name=case_name
             )
-            if ch:
-                commit_hash = ch
-            if rc != 0 and not case_args.dry_run:
+            if rc != 0:
                 return rc
-            all_collected.extend(col)
+            all_cached.extend(cached)
+            for k, v in builds.items():
+                needed_builds.setdefault(k, v)
+            for item in pending:
+                gpu_queues.setdefault(item["gpu_name"], []).append(item)
 
-    if not args.dry_run and not args.no_wait and all_collected and commit_hash:
+    build_events: dict[tuple[str, str, str], tuple[threading.Event, list[int]]] = {}
+    coord_thread: threading.Thread | None = None
+    if needed_builds:
+        missing_names = ", ".join(f"{s}-{a}" for s, _, a in needed_builds)
+        _log(f"Missing llama-bench binaries for {commit_hash[:12]}: {missing_names}")
+        build_events, coord_thread = _start_parallel_builds(
+            {commit_hash: needed_builds}, repo_dir, local_repo_basename, args.repo_url
+        )
+
+    def _run_gpu_worker(items: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+        worker_failed = False
+        worker_collected: list[dict[str, Any]] = []
+        for item in items:
+            f_item, entry = _submit_and_wait_single_bench(item, build_events)
+            if f_item:
+                worker_failed = True
+            elif entry is not None:
+                worker_collected.append(entry)
+        return worker_failed, worker_collected
+
+    failed = False
+    all_collected = list(all_cached)
+    if gpu_queues:
+        with ThreadPoolExecutor(max_workers=len(gpu_queues)) as pool_exec:
+            futures = [pool_exec.submit(_run_gpu_worker, items) for items in gpu_queues.values()]
+            for fut in futures:
+                w_failed, w_col = fut.result()
+                if w_failed:
+                    failed = True
+                all_collected.extend(w_col)
+
+    if coord_thread is not None:
+        coord_thread.join()
+
+    if all_collected:
         bench_base = os.path.abspath(os.path.expanduser(args.output))
         summary_path = os.path.join(bench_base, commit_hash, "summary.json")
         os.makedirs(os.path.dirname(summary_path), exist_ok=True)
@@ -1530,11 +2203,11 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             json.dump(all_collected, f, indent=2)
         print()
         try:
-            _print_bench_summary(all_collected, drop_reps=args.drop_reps)
+            _print_bench_summary(all_collected, drop_reps=args.drop_reps, per_sample=args.samples)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-    return 0
+    return 1 if failed else 0
 
 
 def _resolve_merge_base_with_master(new_hash: str, repo_dir: str, repo_url: str, dry_run: bool) -> str:
@@ -1562,6 +2235,266 @@ def _resolve_merge_base_with_master(new_hash: str, repo_dir: str, repo_url: str,
         return res.stdout.strip().lower()
 
     raise RuntimeError(f"Could not determine merge-base of {new_hash} with master in {repo_dir}")
+
+
+def _build_compare_pair_job(
+    base_item: dict[str, Any],
+    new_item: dict[str, Any],
+    bench_base: str,
+) -> dict[str, Any]:
+    """Build a single paired HTCondor job that runs sleep -> base -> sleep -> new."""
+    new_hash = new_item["commit_hash"]
+    base_hash = base_item["commit_hash"]
+    case_name = new_item["case_name"]
+    run_name = new_item["run_name"]
+    run_index = new_item["run_index"]
+    stack = new_item["stack"]
+    backend = new_item["backend"]
+    arch = new_item["arch"]
+    gpu_name = new_item["gpu_name"]
+
+    case_parts = [case_name, run_name] if case_name else [run_name]
+    if run_index is not None:
+        job_dir = os.path.join(bench_base, new_hash, f"compare_{base_hash[:12]}", *case_parts, f"run_{run_index}")
+    else:
+        job_dir = os.path.join(bench_base, new_hash, f"compare_{base_hash[:12]}", *case_parts)
+
+    label = f"{case_name}/{run_name}" if case_name else run_name
+    if run_index is not None:
+        label = f"{label}#run_{run_index}"
+
+    out_dir = os.path.join(job_dir, "out")
+    script_path = os.path.join(job_dir, "compare.sh")
+    submit_path = os.path.join(job_dir, "compare.sub")
+    log_path = os.path.join(job_dir, "compare.log")
+    out_path = os.path.join(job_dir, "compare.out")
+    err_path = os.path.join(job_dir, "compare.err")
+    staged_base_bin = os.path.join(job_dir, "llama-bench-base")
+    staged_new_bin = os.path.join(job_dir, "llama-bench-new")
+
+    base_args = base_item["bench_cmd_args"]
+    new_args = new_item["bench_cmd_args"]
+    base_cmd = f"./llama-bench-base {base_args} > out/base.json"
+    new_cmd = f"./llama-bench-new {new_args} > out/new.json"
+
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "export PATH",
+        "",
+        "mkdir -p out",
+        '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
+        '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
+        "chmod +x ./llama-bench-base ./llama-bench-new",
+    ]
+    if backend == "ROCm":
+        escaped_name = gpu_name.replace("\\", "\\\\").replace("|", "\\|")
+        script_lines.extend([
+            'if [ -z "${ROCR_VISIBLE_DEVICES:-}" ] && [ -x /usr/local/libexec/htcondor-gpu-wrapper ]; then',
+            f'    BASE_CMD="/usr/local/libexec/htcondor-gpu-wrapper {base_cmd}"',
+            f'    NEW_CMD="/usr/local/libexec/htcondor-gpu-wrapper {new_cmd}"',
+            "else",
+            f'    BASE_CMD="{base_cmd}"',
+            f'    NEW_CMD="{new_cmd}"',
+            '    if [ -z "${ROCR_VISIBLE_DEVICES:-}" ]; then',
+            "        unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES || true",
+            f'        HIP_IDX=$(./llama-bench-base --list-devices 2>/dev/null | sed -n "s|^[[:space:]]*ROCm\\([0-9][0-9]*\\): {escaped_name}.*|\\1|p" | head -n 1 || true)',
+            '        if [ -n "$HIP_IDX" ]; then export HIP_VISIBLE_DEVICES="$HIP_IDX"; fi',
+            "    fi",
+            "fi",
+        ])
+        run_base_line = 'eval "$BASE_CMD"'
+        run_new_line = 'eval "$NEW_CMD"'
+    else:
+        run_base_line = base_cmd
+        run_new_line = new_cmd
+
+    sleep_val = new_item["sleep"]
+    sleep_line = (
+        f"sleep {int(sleep_val) if float(sleep_val).is_integer() else sleep_val}"
+        if sleep_val > 0
+        else None
+    )
+
+    script_lines.extend([
+        f'echo "=== htllama compare: stack={stack} arch={arch} gpu={gpu_name} base={base_hash[:12]} new={new_hash[:12]} ==="',
+        'echo "Host: $(hostname) | Workdir: $(pwd)"',
+    ])
+    if sleep_line:
+        script_lines.append(sleep_line)
+    script_lines.append(run_base_line)
+    if sleep_line:
+        script_lines.append(sleep_line)
+    script_lines.append(run_new_line)
+    script_lines.append("")
+    script_content = "\n".join(script_lines)
+
+    submit_lines: list[str] = []
+    if stack in DOCKER_STACKS:
+        submit_lines.extend([
+            "universe = docker",
+            f"docker_image = {DOCKER_STACKS[stack]}",
+        ])
+    submit_lines.extend([
+        f"executable = {script_path}",
+        "should_transfer_files = YES",
+        "when_to_transfer_output = ON_EXIT",
+        f"transfer_input_files = {staged_base_bin}, {staged_new_bin}",
+        "transfer_output_files = out",
+        f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
+        f"output = {out_path}",
+        f"error = {err_path}",
+        f"log = {log_path}",
+        f"request_gpus = {new_item['gpus']}",
+        f'require_gpus = DeviceName == "{_classad_escape(gpu_name)}"',
+        f"request_cpus = {new_item['cpus']}",
+        f"request_memory = {new_item['request_memory_mb']}",
+        "queue",
+    ])
+    submit_content = "\n".join(submit_lines) + "\n"
+
+    return {
+        "label": label,
+        "case_name": case_name,
+        "stack": stack,
+        "arch": arch,
+        "gpu_name": gpu_name,
+        "gpus": new_item["gpus"],
+        "cpus": new_item["cpus"],
+        "request_memory_mb": new_item["request_memory_mb"],
+        "pool": new_item["pool"],
+        "base_hash": base_hash,
+        "new_hash": new_hash,
+        "base_binary_path": base_item["binary_path"],
+        "new_binary_path": new_item["binary_path"],
+        "staged_base_bin": staged_base_bin,
+        "staged_new_bin": staged_new_bin,
+        "base_dest_json": base_item["dest_json"],
+        "new_dest_json": new_item["dest_json"],
+        "job_dir": job_dir,
+        "out_dir": out_dir,
+        "script_path": script_path,
+        "submit_path": submit_path,
+        "log_path": log_path,
+        "out_path": out_path,
+        "err_path": err_path,
+        "script_content": script_content,
+        "submit_content": submit_content,
+    }
+
+
+def _submit_and_wait_compare_pair(
+    pair_job: dict[str, Any],
+    build_events: dict[tuple[str, str, str], tuple[threading.Event, list[int]]],
+) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
+    """Wait for both base and new builds, submit the paired compare job, wait, and parse outputs."""
+    stack = pair_job["stack"]
+    arch = pair_job["arch"]
+    label = pair_job["label"]
+    base_hash = pair_job["base_hash"]
+    new_hash = pair_job["new_hash"]
+
+    for ch, b_path in ((base_hash, pair_job["base_binary_path"]), (new_hash, pair_job["new_binary_path"])):
+        ev_entry = build_events.get((ch, stack, arch))
+        if ev_entry is not None:
+            ev, rc_box = ev_entry
+            ev.wait()
+            if rc_box[0] != 0 or not os.path.isfile(b_path):
+                _log(f"[{label}] Skipping compare because build {stack}-{arch} ({ch[:12]}) failed.")
+                return True, None, None
+
+    os.makedirs(pair_job["job_dir"], exist_ok=True)
+    for stale in (
+        pair_job["log_path"],
+        pair_job["out_path"],
+        pair_job["err_path"],
+        pair_job["base_dest_json"],
+        pair_job["new_dest_json"],
+    ):
+        if os.path.exists(stale):
+            os.unlink(stale)
+
+    shutil.copy2(pair_job["base_binary_path"], pair_job["staged_base_bin"])
+    shutil.copy2(pair_job["new_binary_path"], pair_job["staged_new_bin"])
+
+    with open(pair_job["script_path"], "w", encoding="utf-8") as f:
+        f.write(pair_job["script_content"])
+    os.chmod(pair_job["script_path"], 0o755)
+
+    with open(pair_job["submit_path"], "w", encoding="utf-8") as f:
+        f.write(pair_job["submit_content"])
+
+    cmd = ["condor_submit"]
+    if pair_job["pool"]:
+        cmd.extend(["-pool", pair_job["pool"]])
+    cmd.append(pair_job["submit_path"])
+
+    _log(
+        f"Submitting paired compare job on {pair_job['gpu_name']!r} "
+        f"({label}, base={base_hash[:12]}, new={new_hash[:12]}, "
+        f"{pair_job['gpus']} GPU, {pair_job['cpus']} CPUs, {pair_job['request_memory_mb']} MiB RAM)..."
+    )
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        _log(f"Error submitting compare job for {label!r}: {res.stderr.strip() or res.stdout.strip()}")
+        return True, None, None
+    if res.stdout.strip():
+        _log(f"  [{label}] {res.stdout.strip()}")
+
+    wait_proc = subprocess.run(["condor_wait", pair_job["log_path"]], stdout=subprocess.DEVNULL)
+    exit_code = _job_exit_code_from_log(pair_job["log_path"])
+
+    for staged_name, dest_json in (
+        ("base.json", pair_job["base_dest_json"]),
+        ("new.json", pair_job["new_dest_json"]),
+    ):
+        staged = os.path.join(pair_job["out_dir"], staged_name)
+        if os.path.isfile(staged):
+            os.makedirs(os.path.dirname(dest_json), exist_ok=True)
+            os.replace(staged, dest_json)
+    if os.path.isdir(pair_job["out_dir"]):
+        try:
+            os.rmdir(pair_job["out_dir"])
+        except OSError:
+            pass
+    for staged_bin in (pair_job["staged_base_bin"], pair_job["staged_new_bin"]):
+        if os.path.exists(staged_bin):
+            os.unlink(staged_bin)
+
+    if (
+        wait_proc.returncode != 0
+        or (exit_code is not None and exit_code != 0)
+        or not os.path.isfile(pair_job["base_dest_json"])
+        or not os.path.isfile(pair_job["new_dest_json"])
+    ):
+        _log(
+            f"[{label}] FAILED (exit_code={exit_code}). "
+            f"Check {pair_job['err_path']} and {pair_job['out_path']}."
+        )
+        return True, None, None
+
+    try:
+        entries: list[dict[str, Any]] = []
+        for dest_json in (pair_job["base_dest_json"], pair_job["new_dest_json"]):
+            with open(dest_json, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+            if not isinstance(rows, list):
+                rows = [rows]
+            entry: dict[str, Any] = {
+                "stack": stack,
+                "arch": arch,
+                "gpu_name": pair_job["gpu_name"],
+                "json_path": dest_json,
+                "rows": rows,
+            }
+            if pair_job["case_name"] is not None:
+                entry["case"] = pair_job["case_name"]
+            entries.append(entry)
+        _log(f"[{label}] OK -> base={pair_job['base_dest_json']}, new={pair_job['new_dest_json']}")
+        return False, entries[0], entries[1]
+    except Exception as exc:
+        _log(f"[{label}] FAILED to parse output JSON: {exc}")
+        return True, None, None
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
@@ -1597,45 +2530,140 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     resolved_base: str | None = None
 
     cases = _iter_cases(args)
+    try:
+        base_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            baseline_ref, args.repo_url, args.dir, args.dry_run
+        )
+    except Exception as exc:
+        print(f"Error preparing baseline commit {baseline_ref!r}: {exc}", file=sys.stderr)
+        return 1
+
+    bench_base = os.path.abspath(os.path.expanduser(args.output))
+    gpu_queues: dict[str, list[dict[str, Any]]] = {}
+    needed_builds_by_commit: dict[str, dict[tuple[str, str, str], dict[str, Any]]] = {}
+
     for idx in range(1, args.runs + 1):
         run_index = idx if args.runs > 1 else None
         for case_name, case_args in cases:
-            if args.runs > 1 or case_name is not None:
-                prefix = f"[{case_name}] " if case_name else ""
-                print(f"=== {prefix}Interleaved run {idx}/{args.runs}: NEW {new_hash[:12]} ===", file=sys.stderr)
-            rc_new, r_new, col_new = _run_bench_for_commit(
-                new_hash, case_args, print_summary=False, run_index=run_index, case_name=case_name
+            rc_n, cached_n, pending_n, builds_n = _prepare_bench_plan(
+                new_hash, case_args, run_index=run_index, case_name=case_name
             )
-            if r_new:
-                resolved_new = r_new
-            if rc_new != 0 and not case_args.dry_run:
-                return rc_new
-            new_collected.extend(col_new)
-
-        for case_name, case_args in cases:
-            if args.runs > 1 or case_name is not None:
-                prefix = f"[{case_name}] " if case_name else ""
-                print(f"=== {prefix}Interleaved run {idx}/{args.runs}: BASE {baseline_ref[:12]} ===", file=sys.stderr)
-            rc_base, r_base, col_base = _run_bench_for_commit(
-                baseline_ref, case_args, print_summary=False, run_index=run_index, case_name=case_name
+            if rc_n != 0:
+                return rc_n
+            rc_b, cached_b, pending_b, builds_b = _prepare_bench_plan(
+                base_hash, case_args, run_index=run_index, case_name=case_name
             )
-            if r_base:
-                resolved_base = r_base
-            if rc_base != 0 and not case_args.dry_run:
-                return rc_base
-            base_collected.extend(col_base)
+            if rc_b != 0:
+                return rc_b
 
-    if not args.dry_run and not args.no_wait and resolved_new and resolved_base:
+            new_by_key = {(it["stack"], it["arch"], it["gpu_name"]): it for it in pending_n}
+            base_by_key = {(it["stack"], it["arch"], it["gpu_name"]): it for it in pending_b}
+            cached_new_by_key = {(e["stack"], e["arch"], e["gpu_name"]): e for e in cached_n}
+            cached_base_by_key = {(e["stack"], e["arch"], e["gpu_name"]): e for e in cached_b}
+
+            all_keys = list(dict.fromkeys([
+                *cached_new_by_key.keys(),
+                *new_by_key.keys(),
+                *cached_base_by_key.keys(),
+                *base_by_key.keys(),
+            ]))
+
+            for key in all_keys:
+                if key in cached_new_by_key and key in cached_base_by_key and not case_args.force:
+                    new_collected.append(cached_new_by_key[key])
+                    base_collected.append(cached_base_by_key[key])
+                    continue
+
+                n_item = new_by_key.get(key)
+                b_item = base_by_key.get(key)
+                if n_item is None or b_item is None:
+                    # One side was cached without --force while the other was missing: force-plan both into one paired job.
+                    forced_args = copy.copy(case_args)
+                    forced_args.force = True
+                    if n_item is None:
+                        _, _, p_n, b_n = _prepare_bench_plan(new_hash, forced_args, run_index=run_index, case_name=case_name)
+                        n_item = next(it for it in p_n if (it["stack"], it["arch"], it["gpu_name"]) == key)
+                        builds_n.update(b_n)
+                    if b_item is None:
+                        _, _, p_b, b_b = _prepare_bench_plan(base_hash, forced_args, run_index=run_index, case_name=case_name)
+                        b_item = next(it for it in p_b if (it["stack"], it["arch"], it["gpu_name"]) == key)
+                        builds_b.update(b_b)
+
+                stack, arch, gpu_name = key
+                backend = n_item["backend"]
+                if (stack, backend, arch) in builds_n:
+                    needed_builds_by_commit.setdefault(new_hash, {}).setdefault((stack, backend, arch), builds_n[(stack, backend, arch)])
+                if (stack, backend, arch) in builds_b:
+                    needed_builds_by_commit.setdefault(base_hash, {}).setdefault((stack, backend, arch), builds_b[(stack, backend, arch)])
+
+                pair_job = _build_compare_pair_job(b_item, n_item, bench_base)
+                gpu_queues.setdefault(gpu_name, []).append(pair_job)
+
+    if args.dry_run:
+        for pair_job in [j for q in gpu_queues.values() for j in q]:
+            print(f"=== [{pair_job['label']}] submit description ({pair_job['submit_path']}) ===")
+            print(pair_job["submit_content"], end="")
+            print(f"=== [{pair_job['label']}] compare script ({pair_job['script_path']}) ===")
+            print(pair_job["script_content"], end="")
+        return 0
+
+    build_events: dict[tuple[str, str, str], tuple[threading.Event, list[int]]] = {}
+    coord_thread: threading.Thread | None = None
+    if needed_builds_by_commit:
+        for ch, builds in needed_builds_by_commit.items():
+            missing_names = ", ".join(f"{s}-{a}" for s, _, a in builds)
+            _log(f"Missing llama-bench binaries for {ch[:12]}: {missing_names}")
+        build_events, coord_thread = _start_parallel_builds(
+            needed_builds_by_commit, repo_dir, local_repo_basename, args.repo_url
+        )
+
+    def _run_compare_gpu_worker(
+        pair_jobs: list[dict[str, Any]],
+    ) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+        w_failed = False
+        w_base: list[dict[str, Any]] = []
+        w_new: list[dict[str, Any]] = []
+        for pj in pair_jobs:
+            f_item, b_entry, n_entry = _submit_and_wait_compare_pair(pj, build_events)
+            if f_item:
+                w_failed = True
+            else:
+                if b_entry is not None:
+                    w_base.append(b_entry)
+                if n_entry is not None:
+                    w_new.append(n_entry)
+        return w_failed, w_base, w_new
+
+    failed = False
+    if gpu_queues:
+        with ThreadPoolExecutor(max_workers=len(gpu_queues)) as pool_exec:
+            futures = [pool_exec.submit(_run_compare_gpu_worker, items) for items in gpu_queues.values()]
+            for fut in futures:
+                w_failed, w_base, w_new = fut.result()
+                if w_failed:
+                    failed = True
+                base_collected.extend(w_base)
+                new_collected.extend(w_new)
+
+    if coord_thread is not None:
+        coord_thread.join()
+
+    if new_collected or base_collected:
         print()
         try:
             _print_compare_summary(
-                resolved_new, resolved_base, new_collected, base_collected, drop_reps=args.drop_reps
+                new_hash,
+                base_hash,
+                new_collected,
+                base_collected,
+                drop_reps=args.drop_reps,
+                per_sample=args.samples,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-    return 0
+    return 1 if failed else 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1958,6 +2986,11 @@ def _build_parser() -> argparse.ArgumentParser:
             type=int,
             default=0,
             help="Number of initial llama-bench repetitions to drop from evaluation (default: 0).",
+        )
+        p.add_argument(
+            "--samples",
+            action="store_true",
+            help="Show individual paired samples in the summary table instead of their median.",
         )
         p.add_argument(
             "--runs",
