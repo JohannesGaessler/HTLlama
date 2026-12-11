@@ -1,0 +1,15 @@
+FROM rocm/dev-ubuntu-24.04:7.2.4-complete
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        ccache \
+        cmake \
+        curl \
+        git \
+        libcurl4-openssl-dev \
+        libssl-dev \
+        ninja-build \
+    && rm -rf /var/lib/apt/lists/*

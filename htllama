@@ -17,6 +17,12 @@ import htcondor2
 DOCKER_STACKS: dict[str, str] = {
     "cuda11": "johannesgaessler/htllama-cuda11:latest",
     "cuda12": "johannesgaessler/htllama-cuda12:latest",
+    "rocm72": "johannesgaessler/htllama-rocm72:latest",
+}
+DOCKER_STACK_BACKENDS: dict[str, str] = {
+    "cuda11": "CUDA",
+    "cuda12": "CUDA",
+    "rocm72": "ROCm",
 }
 STACK_CHOICES = ["host", *DOCKER_STACKS.keys()]
 DEFAULT_REPO_URL = "https://github.com/ggml-org/llama.cpp.git"
@@ -425,9 +431,11 @@ def _detect_condor_gpu_targets(pool: str | None = None) -> list[tuple[str, str]]
 
 
 def _default_stack_for_target(backend: str, arch: str) -> str:
-    """Return the default stack for a GPU target (cuda12 for CUDA cc < 7.5, host otherwise)."""
+    """Return the default stack for a GPU target (cuda12 for CUDA cc < 7.5, rocm72 for ROCm, host otherwise)."""
     if backend == "CUDA" and arch.startswith("cc") and int(arch.removeprefix("cc")) < 75:
         return "cuda12"
+    if backend == "ROCm":
+        return "rocm72"
     return "host"
 
 
@@ -464,9 +472,6 @@ def _generate_build_script(
             'export CCACHE_BASEDIR="$(pwd)"',
             "export CCACHE_NOHASHDIR=1",
             'mkdir -p "$CCACHE_DIR" || true',
-            '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
-            '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
-            "",
         ])
     else:
         lines.extend([
@@ -478,8 +483,13 @@ def _generate_build_script(
             "fi",
             'export CCACHE_BASEDIR="$(pwd)"',
             "export CCACHE_NOHASHDIR=1",
-            "",
         ])
+
+    lines.extend([
+        '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
+        '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
+        "",
+    ])
 
     lines.extend([
         f"SRC_DIR={q_src}",
@@ -491,7 +501,7 @@ def _generate_build_script(
 
     lines.extend([
         "",
-        'CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF)',
+        'CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF)',
         'if command -v ninja >/dev/null 2>&1; then CMAKE_FLAGS+=(-G Ninja); fi',
     ])
 
@@ -764,7 +774,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
     else:
         for stack in explicit_stacks:
             for backend, arch in all_targets:
-                if stack in DOCKER_STACKS and backend != "CUDA":
+                if stack in DOCKER_STACKS and DOCKER_STACK_BACKENDS[stack] != backend:
                     continue
                 if stack == "cuda11" and not args.arch and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
                     continue
@@ -940,7 +950,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             for gpu in unique_gpus:
                 backend = gpu["backend"]
                 arch = gpu["arch"]
-                if stack in DOCKER_STACKS and backend != "CUDA":
+                if stack in DOCKER_STACKS and DOCKER_STACK_BACKENDS[stack] != backend:
                     continue
                 if stack == "cuda11" and arch_filter is None and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
                     continue
@@ -1310,7 +1320,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         choices=STACK_CHOICES,
         default=None,
-        help="Target stack to build (repeatable; default: cuda12 for CUDA cc < 7.5, host otherwise).",
+        help="Target stack to build (repeatable; default: cuda12 for CUDA cc < 7.5, rocm72 for ROCm, host otherwise).",
     )
     build_parser.add_argument(
         "--dir",
@@ -1408,7 +1418,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         choices=STACK_CHOICES,
         default=None,
-        help="Target stack to benchmark (repeatable; default: cuda12 for CUDA cc < 7.5, host otherwise).",
+        help="Target stack to benchmark (repeatable; default: cuda12 for CUDA cc < 7.5, rocm72 for ROCm, host otherwise).",
     )
     bench_parser.add_argument(
         "-g",

@@ -29,7 +29,7 @@ Options:
 - `-c`, `--cpus <N>` — CPU cores to request (default: `4`)
 - `-m`, `--memory`, `--ram <size>` — RAM to request, e.g. `16384`, `32G`, `32GiB` (default: matched GPU VRAM)
 - `-g`, `--gpus <N>` — number of GPUs to request (default: `1`)
-- `-s`, `--stack <name>` — execution stack/environment (`host`, `cuda11`, `cuda12`; default: `host`)
+- `-s`, `--stack <name>` — execution stack/environment (`host`, `cuda11`, `cuda12`, `rocm72`; default: `host`)
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--dry-run` — print the generated submit description without submitting
 
@@ -43,7 +43,7 @@ Checks out `<commit>` in the local `llama.cpp/` subdirectory (or a custom direct
 
 Options:
 
-- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `cuda12` for CUDA `cc < 7.5`, `host` otherwise)
+- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`, `rocm72`; repeatable, default: `cuda12` for CUDA `cc < 7.5`, `rocm72` for ROCm, `host` otherwise)
 - `-a`, `--arch <arch>` — GPU architecture to build, e.g. `cc89`, `cc120`, `gfx1151` (repeatable, default: auto-detected from GPUs in HTCondor)
 - `--dir`, `--repo <path>` — local directory for the `llama.cpp` checkout (default: `./llama.cpp`)
 - `--repo-url <url>` — git repository URL (default: `https://github.com/ggml-org/llama.cpp.git`)
@@ -68,7 +68,7 @@ Resolves `<commit>` to its full hash, builds any missing `llama-bench` binaries 
 Options:
 
 - `-m`, `--model <path>` — GGUF model path passed to `llama-bench` (repeatable; default: `/local/shared/llama_3-8b-q4_0.gguf`)
-- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `cuda12` for CUDA `cc < 7.5`, `host` otherwise)
+- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`, `rocm72`; repeatable, default: `cuda12` for CUDA `cc < 7.5`, `rocm72` for ROCm, `host` otherwise)
 - `-g`, `--gpu <substr>` — case-insensitive GPU `DeviceName` filter (repeatable; default: all GPU models)
 - `-a`, `--arch <arch>` — GPU architecture filter/override (repeatable)
 - `--gpus <N>` — GPUs to request per job (default: `1`)
