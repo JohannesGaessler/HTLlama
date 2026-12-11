@@ -337,13 +337,28 @@ def _sanitize_ref(ref: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", cleaned)
 
 
+def _parse_pr_ref(commit: str) -> str | None:
+    """If commit looks like 'pr<N>' (or 'pr#<N>'), return 'refs/pull/<N>/head'."""
+    match = re.fullmatch(r"pr#?(\d+)", commit.strip(), re.IGNORECASE)
+    if match:
+        return f"refs/pull/{match.group(1)}/head"
+    return None
+
+
 def _checkout_local_repo(repo_dir: str, commit: str, repo_url: str) -> None:
-    """Ensure repo_dir exists as a git clone of llama.cpp and check out commit."""
+    """Ensure repo_dir exists as a git clone of llama.cpp and check out commit (or PR)."""
     if not os.path.exists(repo_dir):
         print(f"Cloning {repo_url} into {repo_dir}...", file=sys.stderr)
         subprocess.run(["git", "clone", repo_url, repo_dir], check=True)
     elif not os.path.exists(os.path.join(repo_dir, ".git")):
         raise RuntimeError(f"Directory {repo_dir!r} exists but is not a git repository.")
+
+    pr_ref = _parse_pr_ref(commit)
+    if pr_ref is not None:
+        print(f"Fetching and checking out {commit} ({pr_ref}) in {repo_dir}...", file=sys.stderr)
+        subprocess.run(["git", "-C", repo_dir, "fetch", "origin", pr_ref], check=True)
+        subprocess.run(["git", "-C", repo_dir, "checkout", "FETCH_HEAD"], check=True)
+        return
 
     print(f"Checking out {commit} in {repo_dir}...", file=sys.stderr)
     res = subprocess.run(
@@ -364,8 +379,11 @@ def _checkout_local_repo(repo_dir: str, commit: str, repo_url: str) -> None:
 
 
 def _resolve_remote_commit_hash(commit: str, repo_url: str) -> str:
-    """Resolve a branch, tag, or short SHA to a full 40-character commit hash."""
+    """Resolve a branch, tag, PR ('pr<N>'), or short SHA to a full 40-character commit hash."""
     cleaned = commit.strip()
+    pr_ref = _parse_pr_ref(cleaned)
+    if pr_ref is not None:
+        cleaned = pr_ref
     if re.fullmatch(r"[0-9a-fA-F]{40}", cleaned):
         return cleaned.lower()
 
@@ -831,19 +849,15 @@ def _gpu_arch_for_record(gpu: dict[str, Any]) -> str | None:
     return None
 
 
-def _print_bench_summary(results: list[dict[str, Any]]) -> None:
-    if not results:
-        print("No benchmark results collected.")
-        return
-
-    headers = ["STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"]
-    rows: list[list[str]] = []
-    for entry in results:
+def _extract_bench_rows(collected: list[dict[str, Any]]) -> list[tuple[tuple[str, str, str, str, str], float | None, float | None]]:
+    """Extract normalized ((stack, arch, gpu_name, model, test_name), avg_ts, stddev_ts) tuples."""
+    extracted: list[tuple[tuple[str, str, str, str, str], float | None, float | None]] = []
+    for entry in collected:
         stack = entry["stack"]
         arch = entry["arch"]
         gpu_name = entry["gpu_name"]
         for row in entry["rows"]:
-            model = row.get("model_type") or os.path.basename(row.get("model_filename", "-"))
+            model = str(row.get("model_type") or os.path.basename(row.get("model_filename", "-")))
             n_prompt = int(row.get("n_prompt", 0) or 0)
             n_gen = int(row.get("n_gen", 0) or 0)
             if n_prompt > 0 and n_gen == 0:
@@ -854,14 +868,30 @@ def _print_bench_summary(results: list[dict[str, Any]]) -> None:
                 test_name = f"pp{n_prompt}/tg{n_gen}"
             avg_ts = row.get("avg_ts")
             stddev_ts = row.get("stddev_ts")
-            if isinstance(avg_ts, (int, float)):
-                if isinstance(stddev_ts, (int, float)) and stddev_ts > 0:
-                    ts_str = f"{avg_ts:.2f} ± {stddev_ts:.2f}"
-                else:
-                    ts_str = f"{avg_ts:.2f}"
-            else:
-                ts_str = "-"
-            rows.append([stack, arch, gpu_name, str(model), test_name, ts_str])
+            avg_val = float(avg_ts) if isinstance(avg_ts, (int, float)) else None
+            std_val = float(stddev_ts) if isinstance(stddev_ts, (int, float)) and stddev_ts > 0 else None
+            extracted.append(((stack, arch, gpu_name, model, test_name), avg_val, std_val))
+    return extracted
+
+
+def _format_ts(avg_ts: float | None, stddev_ts: float | None) -> str:
+    if avg_ts is None:
+        return "-"
+    if stddev_ts is not None:
+        return f"{avg_ts:.2f} ± {stddev_ts:.2f}"
+    return f"{avg_ts:.2f}"
+
+
+def _print_bench_summary(results: list[dict[str, Any]]) -> None:
+    if not results:
+        print("No benchmark results collected.")
+        return
+
+    headers = ["STACK", "ARCH", "GPU", "MODEL", "TEST", "t/s"]
+    rows: list[list[str]] = [
+        [*key, _format_ts(avg_ts, stddev_ts)]
+        for key, avg_ts, stddev_ts in _extract_bench_rows(results)
+    ]
 
     if not rows:
         print("Benchmark JSON files contained no test rows.")
@@ -875,23 +905,84 @@ def _print_bench_summary(results: list[dict[str, Any]]) -> None:
         print(fmt.format(*row))
 
 
-def _cmd_bench(args: argparse.Namespace) -> int:
+def _print_compare_summary(
+    new_hash: str,
+    base_hash: str,
+    new_collected: list[dict[str, Any]],
+    base_collected: list[dict[str, Any]],
+) -> None:
+    new_map: dict[tuple[str, str, str, str, str], tuple[float | None, float | None]] = {}
+    ordered_keys: list[tuple[str, str, str, str, str]] = []
+    for key, avg_ts, std_ts in _extract_bench_rows(new_collected):
+        if key not in new_map:
+            ordered_keys.append(key)
+        new_map[key] = (avg_ts, std_ts)
+
+    base_map: dict[tuple[str, str, str, str, str], tuple[float | None, float | None]] = {}
+    for key, avg_ts, std_ts in _extract_bench_rows(base_collected):
+        if key not in new_map and key not in base_map:
+            ordered_keys.append(key)
+        base_map[key] = (avg_ts, std_ts)
+
+    if not ordered_keys:
+        print("No benchmark results to compare.")
+        return
+
+    headers = [
+        "STACK",
+        "ARCH",
+        "GPU",
+        "MODEL",
+        "TEST",
+        f"BASE ({base_hash[:8]})",
+        f"NEW ({new_hash[:8]})",
+        "DIFF",
+    ]
+    rows: list[list[str]] = []
+    for key in ordered_keys:
+        base_avg, base_std = base_map.get(key, (None, None))
+        new_avg, new_std = new_map.get(key, (None, None))
+        if base_avg is not None and new_avg is not None and base_avg > 0:
+            pct = ((new_avg - base_avg) / base_avg) * 100.0
+            diff_str = f"{pct:+.2f}%"
+        else:
+            diff_str = "-"
+        rows.append([
+            *key,
+            _format_ts(base_avg, base_std),
+            _format_ts(new_avg, new_std),
+            diff_str,
+        ])
+
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def _run_bench_for_commit(
+    commit: str,
+    args: argparse.Namespace,
+    print_summary: bool = True,
+) -> tuple[int, str | None, list[dict[str, Any]]]:
     if args.cpus <= 0:
         print("Error: --cpus must be a positive integer.", file=sys.stderr)
-        return 1
+        return 1, None, []
     if args.gpus <= 0:
         print("Error: --gpus must be a positive integer.", file=sys.stderr)
-        return 1
+        return 1, None, []
     if args.build_cpus <= 0:
         print("Error: --build-cpus must be a positive integer.", file=sys.stderr)
-        return 1
+        return 1, None, []
 
     try:
         build_memory_mb = _parse_memory_mb(args.build_memory)
         bench_memory_override = _parse_memory_mb(args.memory) if args.memory is not None else None
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        return 1, None, []
 
     explicit_stacks = list(dict.fromkeys(args.stack)) if args.stack else None
     builds_base = os.path.abspath(os.path.expanduser(args.builds_dir))
@@ -903,13 +994,13 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             arch_filter = set(_parse_arch_spec(a) for a in args.arch)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
-            return 1
+            return 1, None, []
 
     try:
         all_gpus = query_gpus(pool=args.pool, include_unavailable=True)
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
-        return 1
+        return 1, None, []
 
     if args.gpu:
         needles = [p.lower() for p in args.gpu]
@@ -930,15 +1021,15 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     if not unique_gpus:
         print("Error: no matching GPUs found in HTCondor.", file=sys.stderr)
-        return 1
+        return 1, None, []
 
     try:
         commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
-            args.commit, args.repo_url, args.dir, args.dry_run
+            commit, args.repo_url, args.dir, args.dry_run
         )
     except Exception as exc:
-        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
-        return 1
+        print(f"Error preparing commit {commit!r}: {exc}", file=sys.stderr)
+        return 1, None, []
 
     pair_candidates: list[tuple[str, dict[str, Any]]] = []
     if explicit_stacks is None:
@@ -996,7 +1087,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     if not bench_pairs:
         print("Error: no matching stack/GPU pairs to benchmark.", file=sys.stderr)
-        return 1
+        return 1, commit_hash, []
 
     if needed_builds:
         missing_names = ", ".join(f"{s}-{a}" for s, _, a in needed_builds)
@@ -1016,7 +1107,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
         )
         if build_rc != 0:
-            return build_rc
+            return build_rc, commit_hash, []
 
     models = args.model if args.model else [DEFAULT_BENCH_MODEL]
     bench_cmd_parts = ["./llama-bench", "-o", "json"]
@@ -1061,21 +1152,28 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
             '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
         ]
+        run_cmd_line = bench_cmd_line
         if gpu["backend"] == "ROCm":
             escaped_name = gpu_name.replace("\\", "\\\\").replace("|", "\\|")
             script_lines.extend([
                 "chmod +x ./llama-bench",
-                'if [ -z "${ROCR_VISIBLE_DEVICES:-}" ]; then',
-                "    unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES || true",
-                f'    HIP_IDX=$(./llama-bench --list-devices 2>/dev/null | sed -n "s|^[[:space:]]*ROCm\\([0-9][0-9]*\\): {escaped_name}.*|\\1|p" | head -n 1 || true)',
-                '    if [ -n "$HIP_IDX" ]; then export HIP_VISIBLE_DEVICES="$HIP_IDX"; fi',
+                'if [ -z "${ROCR_VISIBLE_DEVICES:-}" ] && [ -x /usr/local/libexec/htcondor-gpu-wrapper ]; then',
+                f'    RUN_CMD="/usr/local/libexec/htcondor-gpu-wrapper {bench_cmd_line}"',
+                "else",
+                f'    RUN_CMD="{bench_cmd_line}"',
+                '    if [ -z "${ROCR_VISIBLE_DEVICES:-}" ]; then',
+                "        unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES || true",
+                f'        HIP_IDX=$(./llama-bench --list-devices 2>/dev/null | sed -n "s|^[[:space:]]*ROCm\\([0-9][0-9]*\\): {escaped_name}.*|\\1|p" | head -n 1 || true)',
+                '        if [ -n "$HIP_IDX" ]; then export HIP_VISIBLE_DEVICES="$HIP_IDX"; fi',
+                "    fi",
                 "fi",
             ])
+            run_cmd_line = 'eval "$RUN_CMD"'
         script_lines.extend([
             "chmod +x ./llama-bench",
             f'echo "=== htllama bench: stack={stack} arch={arch} gpu={gpu_name} commit={commit_hash} ==="',
             'echo "Host: $(hostname) | Workdir: $(pwd)"',
-            bench_cmd_line,
+            run_cmd_line,
             "",
         ])
         script_content = "\n".join(script_lines)
@@ -1139,7 +1237,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 f"Error submitting bench job for {run_name!r}: {res.stderr.strip() or res.stdout.strip()}",
                 file=sys.stderr,
             )
-            return 1
+            return 1, commit_hash, []
         if res.stdout.strip():
             print(f"  [{run_name}] {res.stdout.strip()}", file=sys.stderr)
 
@@ -1156,12 +1254,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         })
 
     if args.dry_run:
-        return 0
+        return 0, commit_hash, []
 
     if args.no_wait:
         for job in jobs:
             print(f"[{job['run_name']}] output -> {job['dest_json']} (log: {job['log_path']})")
-        return 0
+        return 0, commit_hash, []
 
     failed = False
     collected: list[dict[str, Any]] = list(cached_collected)
@@ -1213,12 +1311,81 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     if collected:
         summary_path = os.path.join(bench_base, commit_hash, "summary.json")
+        os.makedirs(os.path.dirname(summary_path), exist_ok=True)
         with open(summary_path, "w", encoding="utf-8") as f:
             json.dump(collected, f, indent=2)
-        print()
-        _print_bench_summary(collected)
+        if print_summary:
+            print()
+            _print_bench_summary(collected)
 
-    return 1 if failed else 0
+    return (1 if failed else 0), commit_hash, collected
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    rc, _, _ = _run_bench_for_commit(args.commit, args, print_summary=True)
+    return rc
+
+
+def _resolve_merge_base_with_master(new_hash: str, repo_dir: str, repo_url: str, dry_run: bool) -> str:
+    """Find the merge-base of new_hash with master (or origin/master)."""
+    if not os.path.exists(os.path.join(repo_dir, ".git")) and not dry_run:
+        _checkout_local_repo(repo_dir, new_hash, repo_url)
+
+    for ref in ("master", "origin/master"):
+        res = subprocess.run(
+            ["git", "-C", repo_dir, "merge-base", new_hash, ref],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().lower()
+
+    if not dry_run:
+        subprocess.run(["git", "-C", repo_dir, "fetch", "origin", "master"], check=True)
+        res = subprocess.run(
+            ["git", "-C", repo_dir, "merge-base", new_hash, "origin/master"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip().lower()
+
+    raise RuntimeError(f"Could not determine merge-base of {new_hash} with master in {repo_dir}")
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    try:
+        new_hash, repo_dir, _ = _resolve_commit_and_prepare_repo(
+            args.commit, args.repo_url, args.dir, args.dry_run
+        )
+    except Exception as exc:
+        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.baseline is not None:
+        baseline_ref = args.baseline
+    else:
+        try:
+            baseline_ref = _resolve_merge_base_with_master(new_hash, repo_dir, args.repo_url, args.dry_run)
+        except Exception as exc:
+            print(f"Error finding merge-base with master: {exc}", file=sys.stderr)
+            return 1
+
+    print(f"Comparing NEW {new_hash[:12]} vs BASE {baseline_ref[:12]}...", file=sys.stderr)
+
+    rc_new, resolved_new, new_collected = _run_bench_for_commit(new_hash, args, print_summary=False)
+    if rc_new != 0 and not args.dry_run:
+        return rc_new
+
+    rc_base, resolved_base, base_collected = _run_bench_for_commit(baseline_ref, args, print_summary=False)
+    if rc_base != 0 and not args.dry_run:
+        return rc_base
+
+    if not args.dry_run and not args.no_wait and resolved_new and resolved_base:
+        print()
+        _print_compare_summary(resolved_new, resolved_base, new_collected, base_collected)
+
+    return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1397,6 +1564,138 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print generated submit descriptions and build scripts without submitting.",
     )
 
+    def _add_bench_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "-m",
+            "--model",
+            action="append",
+            default=None,
+            help=f"Path to GGUF model file passed to llama-bench (repeatable; default: {DEFAULT_BENCH_MODEL}).",
+        )
+        p.add_argument(
+            "-s",
+            "--stack",
+            action="append",
+            choices=STACK_CHOICES,
+            default=None,
+            help="Target stack to benchmark (repeatable; default: cuda12 for CUDA cc < 7.5, rocm72 for ROCm, host otherwise).",
+        )
+        p.add_argument(
+            "-g",
+            "--gpu",
+            action="append",
+            default=None,
+            help="Case-insensitive GPU DeviceName substring filter (repeatable; default: all GPU models).",
+        )
+        p.add_argument(
+            "-a",
+            "--arch",
+            action="append",
+            default=None,
+            help="GPU architecture filter/override, e.g. cc89, gfx1151 (repeatable).",
+        )
+        p.add_argument(
+            "--gpus",
+            type=int,
+            default=1,
+            help="Number of GPUs to request per benchmark job (default: 1).",
+        )
+        p.add_argument(
+            "-c",
+            "--cpus",
+            type=int,
+            default=4,
+            help="Number of CPU cores to request per benchmark job (default: 4).",
+        )
+        p.add_argument(
+            "--memory",
+            "--ram",
+            dest="memory",
+            default=None,
+            help="RAM to request per benchmark job (default: matched GPU VRAM).",
+        )
+        p.add_argument(
+            "-ngl",
+            "--n-gpu-layers",
+            dest="ngl",
+            type=int,
+            default=None,
+            help="Number of layers to offload to GPU (-ngl passed to llama-bench).",
+        )
+        p.add_argument(
+            "--bench-args",
+            default=None,
+            help="Additional arguments passed to llama-bench.",
+        )
+        p.add_argument(
+            "--builds-dir",
+            default=DEFAULT_BUILDS_DIR,
+            help=f"Base directory for built llama-bench binaries (default: {DEFAULT_BUILDS_DIR}).",
+        )
+        p.add_argument(
+            "--dir",
+            "--repo",
+            dest="dir",
+            default=DEFAULT_REPO_DIR,
+            help=f"Local directory for llama.cpp checkout if building is needed (default: {DEFAULT_REPO_DIR}).",
+        )
+        p.add_argument(
+            "--repo-url",
+            default=DEFAULT_REPO_URL,
+            help=f"Git repository URL for llama.cpp (default: {DEFAULT_REPO_URL}).",
+        )
+        p.add_argument(
+            "--ccache-dir",
+            default=DEFAULT_CCACHE_DIR,
+            help=f"ccache directory for host builds (default: {DEFAULT_CCACHE_DIR}).",
+        )
+        p.add_argument(
+            "--cmake-args",
+            default=None,
+            help="Additional CMake arguments if building is needed.",
+        )
+        p.add_argument(
+            "--build-cpus",
+            type=int,
+            default=16,
+            help="CPU cores to request if building is needed (default: 16).",
+        )
+        p.add_argument(
+            "--build-memory",
+            default="16G",
+            help="RAM to request if building is needed (default: 16G).",
+        )
+        p.add_argument(
+            "-o",
+            "--output",
+            default=DEFAULT_BENCH_DIR,
+            help=f"Base output directory for benchmark JSON results (default: {DEFAULT_BENCH_DIR}).",
+        )
+        p.add_argument(
+            "--pool",
+            help="HTCondor collector host (defaults to configured pool).",
+        )
+        p.add_argument(
+            "--no-wait",
+            "--detach",
+            dest="no_wait",
+            action="store_true",
+            help="Submit benchmark job(s) and exit without waiting for completion.",
+        )
+        p.add_argument(
+            "-f",
+            "--force",
+            "--rerun",
+            dest="force",
+            action="store_true",
+            help="Re-run benchmarks even if cached bench.json results already exist.",
+        )
+        p.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Print generated submit descriptions and scripts without submitting.",
+        )
+
     bench_parser = subparsers.add_parser(
         "bench",
         help="Build (if needed) and run llama-bench on HTCondor GPUs, collecting JSON results.",
@@ -1405,136 +1704,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "commit",
         help="llama.cpp commit SHA, tag, or branch to benchmark.",
     )
-    bench_parser.add_argument(
-        "-m",
-        "--model",
-        action="append",
+    _add_bench_options(bench_parser)
+
+    compare_parser = subparsers.add_parser(
+        "compare",
+        help="Build and benchmark two commits and print a performance comparison table.",
+    )
+    compare_parser.add_argument(
+        "commit",
+        help="New llama.cpp commit SHA, tag, or branch to test.",
+    )
+    compare_parser.add_argument(
+        "baseline",
+        nargs="?",
         default=None,
-        help=f"Path to GGUF model file passed to llama-bench (repeatable; default: {DEFAULT_BENCH_MODEL}).",
+        help="Baseline commit SHA, tag, or branch (default: merge-base of <commit> with master).",
     )
-    bench_parser.add_argument(
-        "-s",
-        "--stack",
-        action="append",
-        choices=STACK_CHOICES,
-        default=None,
-        help="Target stack to benchmark (repeatable; default: cuda12 for CUDA cc < 7.5, rocm72 for ROCm, host otherwise).",
-    )
-    bench_parser.add_argument(
-        "-g",
-        "--gpu",
-        action="append",
-        default=None,
-        help="Case-insensitive GPU DeviceName substring filter (repeatable; default: all GPU models).",
-    )
-    bench_parser.add_argument(
-        "-a",
-        "--arch",
-        action="append",
-        default=None,
-        help="GPU architecture filter/override, e.g. cc89, gfx1151 (repeatable).",
-    )
-    bench_parser.add_argument(
-        "--gpus",
-        type=int,
-        default=1,
-        help="Number of GPUs to request per benchmark job (default: 1).",
-    )
-    bench_parser.add_argument(
-        "-c",
-        "--cpus",
-        type=int,
-        default=4,
-        help="Number of CPU cores to request per benchmark job (default: 4).",
-    )
-    bench_parser.add_argument(
-        "--memory",
-        "--ram",
-        dest="memory",
-        default=None,
-        help="RAM to request per benchmark job (default: matched GPU VRAM).",
-    )
-    bench_parser.add_argument(
-        "-ngl",
-        "--n-gpu-layers",
-        dest="ngl",
-        type=int,
-        default=None,
-        help="Number of layers to offload to GPU (-ngl passed to llama-bench).",
-    )
-    bench_parser.add_argument(
-        "--bench-args",
-        default=None,
-        help="Additional arguments passed to llama-bench.",
-    )
-    bench_parser.add_argument(
-        "--builds-dir",
-        default=DEFAULT_BUILDS_DIR,
-        help=f"Base directory for built llama-bench binaries (default: {DEFAULT_BUILDS_DIR}).",
-    )
-    bench_parser.add_argument(
-        "--dir",
-        "--repo",
-        dest="dir",
-        default=DEFAULT_REPO_DIR,
-        help=f"Local directory for llama.cpp checkout if building is needed (default: {DEFAULT_REPO_DIR}).",
-    )
-    bench_parser.add_argument(
-        "--repo-url",
-        default=DEFAULT_REPO_URL,
-        help=f"Git repository URL for llama.cpp (default: {DEFAULT_REPO_URL}).",
-    )
-    bench_parser.add_argument(
-        "--ccache-dir",
-        default=DEFAULT_CCACHE_DIR,
-        help=f"ccache directory for host builds (default: {DEFAULT_CCACHE_DIR}).",
-    )
-    bench_parser.add_argument(
-        "--cmake-args",
-        default=None,
-        help="Additional CMake arguments if building is needed.",
-    )
-    bench_parser.add_argument(
-        "--build-cpus",
-        type=int,
-        default=16,
-        help="CPU cores to request if building is needed (default: 16).",
-    )
-    bench_parser.add_argument(
-        "--build-memory",
-        default="16G",
-        help="RAM to request if building is needed (default: 16G).",
-    )
-    bench_parser.add_argument(
-        "-o",
-        "--output",
-        default=DEFAULT_BENCH_DIR,
-        help=f"Base output directory for benchmark JSON results (default: {DEFAULT_BENCH_DIR}).",
-    )
-    bench_parser.add_argument(
-        "--pool",
-        help="HTCondor collector host (defaults to configured pool).",
-    )
-    bench_parser.add_argument(
-        "--no-wait",
-        "--detach",
-        dest="no_wait",
-        action="store_true",
-        help="Submit benchmark job(s) and exit without waiting for completion.",
-    )
-    bench_parser.add_argument(
-        "-f",
-        "--force",
-        "--rerun",
-        dest="force",
-        action="store_true",
-        help="Re-run benchmarks even if cached bench.json results already exist.",
-    )
-    bench_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print generated submit descriptions and scripts without submitting.",
-    )
+    _add_bench_options(compare_parser)
 
     return parser
 
@@ -1549,6 +1735,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_build(args)
     if args.command == "bench":
         return _cmd_bench(args)
+    if args.command == "compare":
+        return _cmd_compare(args)
     return _cmd_list(args)
 
 

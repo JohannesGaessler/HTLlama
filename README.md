@@ -39,7 +39,7 @@ Options:
 ./htllama build <commit>
 ```
 
-Checks out `<commit>` in the local `llama.cpp/` subdirectory (or a custom directory via `--dir`), transfers the source to HTCondor, and submits one build job per stack and GPU architecture, saving `llama-bench` to `~/.local/share/htllama/builds/<commit-hash>/<stack>-<arch>/llama-bench` and waiting for completion.
+Checks out `<commit>` (a commit SHA, branch, tag, or `pr<N>` for a GitHub PR) in the local `llama.cpp/` subdirectory (or a custom directory via `--dir`), transfers the source to HTCondor, and submits one build job per stack and GPU architecture, saving `llama-bench` to `~/.local/share/htllama/builds/<commit-hash>/<stack>-<arch>/llama-bench` and waiting for completion.
 
 Options:
 
@@ -81,3 +81,11 @@ Options:
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--no-wait`, `--detach` — submit jobs and exit without waiting
 - `--dry-run` — print generated submit descriptions and scripts without submitting
+
+### Compare two commits
+
+```bash
+./htllama compare <new-commit> [<baseline-commit>]
+```
+
+Builds (if needed) and benchmarks `<new-commit>` against `<baseline-commit>` (or the `git merge-base` of `<new-commit>` with `master` when `<baseline-commit>` is omitted), then prints a side-by-side comparison table with percentage diffs. Accepts the same options as `htllama bench`.
