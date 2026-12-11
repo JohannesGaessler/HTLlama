@@ -43,7 +43,7 @@ Checks out `<commit>` in the local `llama.cpp/` subdirectory (or a custom direct
 
 Options:
 
-- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `host`)
+- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `cuda12` for CUDA `cc < 7.5`, `host` otherwise)
 - `-a`, `--arch <arch>` — GPU architecture to build, e.g. `cc89`, `cc120`, `gfx1151` (repeatable, default: auto-detected from GPUs in HTCondor)
 - `--dir`, `--repo <path>` — local directory for the `llama.cpp` checkout (default: `./llama.cpp`)
 - `--repo-url <url>` — git repository URL (default: `https://github.com/ggml-org/llama.cpp.git`)
@@ -68,7 +68,7 @@ Resolves `<commit>` to its full hash, builds any missing `llama-bench` binaries 
 Options:
 
 - `-m`, `--model <path>` — GGUF model path passed to `llama-bench` (repeatable; default: `/local/shared/llama_3-8b-q4_0.gguf`)
-- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `host`)
+- `-s`, `--stack <name>` — target stack (`host`, `cuda11`, `cuda12`; repeatable, default: `cuda12` for CUDA `cc < 7.5`, `host` otherwise)
 - `-g`, `--gpu <substr>` — case-insensitive GPU `DeviceName` filter (repeatable; default: all GPU models)
 - `-a`, `--arch <arch>` — GPU architecture filter/override (repeatable)
 - `--gpus <N>` — GPUs to request per job (default: `1`)

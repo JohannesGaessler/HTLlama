@@ -15,17 +15,15 @@ from typing import Any
 import htcondor2
 
 DOCKER_STACKS: dict[str, str] = {
-    "cuda11": "nvidia/cuda:11.8.0-devel-ubuntu22.04",
-    "cuda12": "nvidia/cuda:12.6.3-devel-ubuntu24.04",
+    "cuda11": "johannesgaessler/htllama-cuda11:latest",
+    "cuda12": "johannesgaessler/htllama-cuda12:latest",
 }
 STACK_CHOICES = ["host", *DOCKER_STACKS.keys()]
-DEFAULT_BUILD_STACKS = ["host"]
 DEFAULT_REPO_URL = "https://github.com/ggml-org/llama.cpp.git"
 DEFAULT_REPO_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "llama.cpp")
 DEFAULT_BUILDS_DIR = os.path.join("~", ".local", "share", "htllama", "builds")
 DEFAULT_BENCH_DIR = os.path.join("~", ".local", "share", "htllama", "bench")
 DEFAULT_BENCH_MODEL = "/local/shared/llama_3-8b-q4_0.gguf"
-DEFAULT_CACHE_DIR = os.path.join("~", ".cache", "htllama")
 DEFAULT_CCACHE_DIR = "/local/shared/.cache/ccache"
 ROCM_CAPABILITY_MAP: dict[str, str] = {
     "9.0": "gfx90a",
@@ -55,9 +53,6 @@ ROCM_DEVICE_MAP: list[tuple[str, str]] = [
     ("6900", "gfx1030"),
     ("6800", "gfx1030"),
 ]
-CMAKE_VERSION = "3.31.6"
-CMAKE_ARCHIVE_NAME = f"cmake-{CMAKE_VERSION}-linux-x86_64.tar.gz"
-CMAKE_URL = f"https://github.com/Kitware/CMake/releases/download/v{CMAKE_VERSION}/{CMAKE_ARCHIVE_NAME}"
 
 
 def _eval_gpu_ref(ad: Any, ref: Any) -> dict[str, Any] | None:
@@ -429,16 +424,11 @@ def _detect_condor_gpu_targets(pool: str | None = None) -> list[tuple[str, str]]
     return targets
 
 
-def _ensure_cached_file(url: str, dest_path: str, refresh: bool = False) -> str:
-    """Download url to dest_path if missing (or if refresh=True)."""
-    if not refresh and os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
-        return dest_path
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-    tmp_path = f"{dest_path}.tmp"
-    print(f"Downloading {url} -> {dest_path}...", file=sys.stderr)
-    urllib.request.urlretrieve(url, tmp_path)
-    os.replace(tmp_path, dest_path)
-    return dest_path
+def _default_stack_for_target(backend: str, arch: str) -> str:
+    """Return the default stack for a GPU target (cuda12 for CUDA cc < 7.5, host otherwise)."""
+    if backend == "CUDA" and arch.startswith("cc") and int(arch.removeprefix("cc")) < 75:
+        return "cuda12"
+    return "host"
 
 
 def _generate_build_script(
@@ -468,16 +458,7 @@ def _generate_build_script(
         "",
     ]
 
-    if stack in DOCKER_STACKS:
-        lines.extend([
-            f'echo "Unpacking portable CMake {CMAKE_VERSION}..."',
-            "mkdir -p _cmake",
-            f"tar -xzf {shlex.quote(CMAKE_ARCHIVE_NAME)} -C _cmake --strip-components=1",
-            'export PATH="$(pwd)/_cmake/bin:$PATH"',
-            "cmake --version",
-            "",
-        ])
-    else:
+    if stack not in DOCKER_STACKS:
         lines.extend([
             f"export CCACHE_DIR={q_ccache_dir}",
             'export CCACHE_BASEDIR="$(pwd)"',
@@ -485,6 +466,18 @@ def _generate_build_script(
             'mkdir -p "$CCACHE_DIR" || true',
             '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
             '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
+            "",
+        ])
+    else:
+        lines.extend([
+            f"if [ -d {q_ccache_dir} ] && [ -w {q_ccache_dir} ]; then",
+            f"    export CCACHE_DIR={q_ccache_dir}",
+            "else",
+            '    export CCACHE_DIR="$(pwd)/.ccache"',
+            '    mkdir -p "$CCACHE_DIR"',
+            "fi",
+            'export CCACHE_BASEDIR="$(pwd)"',
+            "export CCACHE_NOHASHDIR=1",
             "",
         ])
 
@@ -499,6 +492,7 @@ def _generate_build_script(
     lines.extend([
         "",
         'CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF)',
+        'if command -v ninja >/dev/null 2>&1; then CMAKE_FLAGS+=(-G Ninja); fi',
     ])
 
     if backend == "CUDA":
@@ -585,17 +579,6 @@ def _run_build_targets(
     dry_run: bool,
 ) -> int:
     """Generate, submit, and optionally wait for HTCondor build jobs."""
-    cache_dir = os.path.abspath(os.path.expanduser(DEFAULT_CACHE_DIR))
-    has_docker_stack = any(stack in DOCKER_STACKS for stack, _, _ in build_targets)
-    cmake_archive_path = os.path.join(cache_dir, CMAKE_ARCHIVE_NAME) if has_docker_stack else None
-
-    if cmake_archive_path is not None and not dry_run:
-        try:
-            _ensure_cached_file(CMAKE_URL, cmake_archive_path, refresh=False)
-        except Exception as exc:
-            print(f"Error downloading CMake archive {CMAKE_URL}: {exc}", file=sys.stderr)
-            return 1
-
     jobs: list[dict[str, str]] = []
     for stack, backend, arch in build_targets:
         target_name = f"{stack}-{arch}"
@@ -620,8 +603,6 @@ def _run_build_targets(
         )
 
         input_files: list[str] = [repo_dir]
-        if stack in DOCKER_STACKS and cmake_archive_path is not None:
-            input_files.append(cmake_archive_path)
 
         submit_lines: list[str] = []
         if stack in DOCKER_STACKS:
@@ -748,7 +729,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    stacks = list(dict.fromkeys(args.stack or DEFAULT_BUILD_STACKS))
+    explicit_stacks = list(dict.fromkeys(args.stack)) if args.stack else None
     output_base = os.path.abspath(os.path.expanduser(args.output))
 
     if args.arch:
@@ -776,13 +757,18 @@ def _cmd_build(args: argparse.Namespace) -> int:
         return 1
 
     build_targets: list[tuple[str, str, str]] = []
-    for stack in stacks:
+    if explicit_stacks is None:
         for backend, arch in all_targets:
-            if stack in DOCKER_STACKS and backend != "CUDA":
-                continue
-            if stack == "cuda11" and not args.arch and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
-                continue
+            stack = _default_stack_for_target(backend, arch)
             build_targets.append((stack, backend, arch))
+    else:
+        for stack in explicit_stacks:
+            for backend, arch in all_targets:
+                if stack in DOCKER_STACKS and backend != "CUDA":
+                    continue
+                if stack == "cuda11" and not args.arch and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
+                    continue
+                build_targets.append((stack, backend, arch))
 
     if not build_targets:
         print("Error: no matching stack/architecture build targets.", file=sys.stderr)
@@ -897,7 +883,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    stacks = list(dict.fromkeys(args.stack or DEFAULT_BUILD_STACKS))
+    explicit_stacks = list(dict.fromkeys(args.stack)) if args.stack else None
     builds_base = os.path.abspath(os.path.expanduser(args.builds_dir))
     bench_base = os.path.abspath(os.path.expanduser(args.output))
 
@@ -944,48 +930,59 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
         return 1
 
+    pair_candidates: list[tuple[str, dict[str, Any]]] = []
+    if explicit_stacks is None:
+        for gpu in unique_gpus:
+            stack = _default_stack_for_target(gpu["backend"], gpu["arch"])
+            pair_candidates.append((stack, gpu))
+    else:
+        for stack in explicit_stacks:
+            for gpu in unique_gpus:
+                backend = gpu["backend"]
+                arch = gpu["arch"]
+                if stack in DOCKER_STACKS and backend != "CUDA":
+                    continue
+                if stack == "cuda11" and arch_filter is None and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
+                    continue
+                pair_candidates.append((stack, gpu))
+
     bench_pairs: list[tuple[str, dict[str, Any]]] = []
     cached_collected: list[dict[str, Any]] = []
     pending_pairs: list[tuple[str, dict[str, Any]]] = []
     needed_builds: dict[tuple[str, str, str], str] = {}
-    for stack in stacks:
-        for gpu in unique_gpus:
-            backend = gpu["backend"]
-            arch = gpu["arch"]
-            if stack in DOCKER_STACKS and backend != "CUDA":
-                continue
-            if stack == "cuda11" and arch_filter is None and arch.startswith("cc") and int(arch.removeprefix("cc")) >= 100:
-                continue
-            bench_pairs.append((stack, gpu))
+    for stack, gpu in pair_candidates:
+        backend = gpu["backend"]
+        arch = gpu["arch"]
+        bench_pairs.append((stack, gpu))
 
-            gpu_name = gpu["name"]
-            gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
-            run_name = f"{stack}-{arch}-{gpu_slug}"
-            dest_json = os.path.join(bench_base, commit_hash, run_name, "bench.json")
+        gpu_name = gpu["name"]
+        gpu_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", gpu_name).strip("_")
+        run_name = f"{stack}-{arch}-{gpu_slug}"
+        dest_json = os.path.join(bench_base, commit_hash, run_name, "bench.json")
 
-            if not args.force and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
-                try:
-                    with open(dest_json, "r", encoding="utf-8") as f:
-                        rows = json.load(f)
-                    if not isinstance(rows, list):
-                        rows = [rows]
-                    if rows:
-                        print(f"Using cached result for {run_name}: {dest_json}", file=sys.stderr)
-                        cached_collected.append({
-                            "stack": stack,
-                            "arch": arch,
-                            "gpu_name": gpu_name,
-                            "json_path": dest_json,
-                            "rows": rows,
-                        })
-                        continue
-                except Exception:
-                    pass
+        if not args.force and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
+            try:
+                with open(dest_json, "r", encoding="utf-8") as f:
+                    rows = json.load(f)
+                if not isinstance(rows, list):
+                    rows = [rows]
+                if rows:
+                    print(f"Using cached result for {run_name}: {dest_json}", file=sys.stderr)
+                    cached_collected.append({
+                        "stack": stack,
+                        "arch": arch,
+                        "gpu_name": gpu_name,
+                        "json_path": dest_json,
+                        "rows": rows,
+                    })
+                    continue
+            except Exception:
+                pass
 
-            pending_pairs.append((stack, gpu))
-            binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
-            if not os.path.isfile(binary_path):
-                needed_builds[(stack, backend, arch)] = binary_path
+        pending_pairs.append((stack, gpu))
+        binary_path = os.path.join(builds_base, commit_hash, f"{stack}-{arch}", "llama-bench")
+        if not os.path.isfile(binary_path):
+            needed_builds[(stack, backend, arch)] = binary_path
 
     if not bench_pairs:
         print("Error: no matching stack/GPU pairs to benchmark.", file=sys.stderr)
@@ -1055,7 +1052,15 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
         ]
         if gpu["backend"] == "ROCm":
-            script_lines.append("unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES || true")
+            escaped_name = gpu_name.replace("\\", "\\\\").replace("|", "\\|")
+            script_lines.extend([
+                "chmod +x ./llama-bench",
+                'if [ -z "${ROCR_VISIBLE_DEVICES:-}" ]; then',
+                "    unset GPU_DEVICE_ORDINAL CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES || true",
+                f'    HIP_IDX=$(./llama-bench --list-devices 2>/dev/null | sed -n "s|^[[:space:]]*ROCm\\([0-9][0-9]*\\): {escaped_name}.*|\\1|p" | head -n 1 || true)',
+                '    if [ -n "$HIP_IDX" ]; then export HIP_VISIBLE_DEVICES="$HIP_IDX"; fi',
+                "fi",
+            ])
         script_lines.extend([
             "chmod +x ./llama-bench",
             f'echo "=== htllama bench: stack={stack} arch={arch} gpu={gpu_name} commit={commit_hash} ==="',
@@ -1305,7 +1310,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         choices=STACK_CHOICES,
         default=None,
-        help="Target stack to build (repeatable; default: host).",
+        help="Target stack to build (repeatable; default: cuda12 for CUDA cc < 7.5, host otherwise).",
     )
     build_parser.add_argument(
         "--dir",
@@ -1403,7 +1408,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         choices=STACK_CHOICES,
         default=None,
-        help="Target stack to benchmark (repeatable; default: host).",
+        help="Target stack to benchmark (repeatable; default: cuda12 for CUDA cc < 7.5, host otherwise).",
     )
     bench_parser.add_argument(
         "-g",
