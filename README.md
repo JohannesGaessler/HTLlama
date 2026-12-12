@@ -86,6 +86,7 @@ Options:
 - `--runs <N>` — number of benchmark runs (interleaved in `compare`, taking the median runtime before converting to t/s; default: `1`)
 - `--samples` — show individual paired samples in the summary table instead of their median
 - `-o`, `--output <dir>` — base output directory (default: `~/.local/share/htllama/bench`)
+- `--out <file>` — write the Markdown summary table to `<file>` (default when using `--config`: `./out/<config>.md`)
 - `--config <path>` — path to a TOML or JSON config file with `bench`/`compare` options (CLI flags override config values; supports `[benchmarks.<name>]` sections inheriting top-level defaults)
 - `--pool <host>` — query/submit to a specific HTCondor collector
 - `--no-wait`, `--detach` — submit jobs and exit without waiting
