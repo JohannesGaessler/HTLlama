@@ -102,3 +102,11 @@ Options:
 ```
 
 Builds (if needed) and benchmarks `<new-commit>` against `<baseline-commit>` (or the `git merge-base` of `<new-commit>` with `master` when `<baseline-commit>` is omitted), then prints a side-by-side comparison table with percentage diffs. Accepts the same options as `htllama bench`.
+
+### Benchmark full build times across machines
+
+```bash
+./htllama bench-build <commit>
+```
+
+Books each HTCondor machine exclusively (all cores and RAM), disables `ccache`, and benchmarks full non-native (`-DGGML_NATIVE=OFF`) builds for CPU-only as well as CUDA/ROCm backends available on that machine, reporting CPU model, cores, RAM, RAM frequency, wall time, and total CPU time.

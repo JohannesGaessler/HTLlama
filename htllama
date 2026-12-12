@@ -39,6 +39,7 @@ DEFAULT_REPO_URL = "https://github.com/ggml-org/llama.cpp.git"
 DEFAULT_REPO_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "llama.cpp")
 DEFAULT_BUILDS_DIR = os.path.join("~", ".local", "share", "htllama", "builds")
 DEFAULT_BENCH_DIR = os.path.join("~", ".local", "share", "htllama", "bench")
+DEFAULT_BENCH_BUILD_DIR = os.path.join("~", ".local", "share", "htllama", "bench-build")
 DEFAULT_BENCH_MODEL = "/local/shared/llama_3-8b-q4_0.gguf"
 DEFAULT_CCACHE_DIR = "/local/shared/.cache/ccache"
 ROCM_CAPABILITY_MAP: dict[str, str] = {
@@ -704,11 +705,14 @@ def _run_build_targets(
                 file=sys.stderr,
             )
             return 1
+        cluster_id = _record_submitted_cluster(res.stdout, pool)
         if res.stdout.strip():
             print(f"  [{target_name}] {res.stdout.strip()}", file=sys.stderr)
 
         jobs.append({
             "stack": target_name,
+            "cluster_id": cluster_id,
+            "pool": pool,
             "dest_binary": dest_binary,
             "out_dir": out_dir,
             "log_path": log_path,
@@ -725,14 +729,10 @@ def _run_build_targets(
         return 0
 
     print("Waiting for HTCondor build job(s) to finish...", file=sys.stderr)
-    wait_procs = [
-        (job, subprocess.Popen(["condor_wait", job["log_path"]], stdout=subprocess.DEVNULL))
-        for job in jobs
-    ]
-
     failed = False
-    for job, proc in wait_procs:
-        wait_rc = proc.wait()
+    for job in jobs:
+        wait_rc = _run_cancellable_wait(job["log_path"])
+        _untrack_cluster(job.get("cluster_id"), job.get("pool"))
         exit_code = _job_exit_code_from_log(job["log_path"])
         staged_binary = os.path.join(job["out_dir"], "llama-bench")
         if os.path.isfile(staged_binary):
@@ -842,6 +842,82 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 _LOG_LOCK = threading.Lock()
 _ACTIVE_TRACKER: "_GpuProgressTracker | None" = None
+_CANCEL_EVENT = threading.Event()
+_ACTIVE_TRACK_LOCK = threading.Lock()
+_ACTIVE_CLUSTERS: dict[str, set[str]] = {}
+_ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
+_CLEANUP_LOCK = threading.Lock()
+_CLEANED_UP = False
+
+
+def _record_submitted_cluster(stdout: str, pool: str | None) -> str | None:
+    match = re.search(r"submitted to cluster (\d+)", stdout)
+    if not match:
+        return None
+    cluster_id = match.group(1)
+    with _ACTIVE_TRACK_LOCK:
+        _ACTIVE_CLUSTERS.setdefault(pool or "", set()).add(cluster_id)
+    return cluster_id
+
+
+def _untrack_cluster(cluster_id: str | None, pool: str | None) -> None:
+    if not cluster_id:
+        return
+    with _ACTIVE_TRACK_LOCK:
+        if not _CANCEL_EVENT.is_set():
+            s = _ACTIVE_CLUSTERS.get(pool or "")
+            if s is not None:
+                s.discard(cluster_id)
+
+
+def _run_cancellable_wait(log_path: str) -> int:
+    if _CANCEL_EVENT.is_set():
+        return 1
+    proc = subprocess.Popen(
+        ["condor_wait", log_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    with _ACTIVE_TRACK_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        if _CANCEL_EVENT.is_set():
+            proc.terminate()
+        return proc.wait()
+    finally:
+        with _ACTIVE_TRACK_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+
+
+def _cleanup_on_interrupt() -> None:
+    global _ACTIVE_TRACKER, _CLEANED_UP
+    with _CLEANUP_LOCK:
+        if _CLEANED_UP:
+            return
+        _CLEANED_UP = True
+        _CANCEL_EVENT.set()
+        with _LOG_LOCK:
+            _ACTIVE_TRACKER = None
+        with _ACTIVE_TRACK_LOCK:
+            procs = list(_ACTIVE_PROCS)
+            clusters_by_pool = {k: sorted(v, key=int) for k, v in _ACTIVE_CLUSTERS.items() if v}
+            _ACTIVE_CLUSTERS.clear()
+        for proc in procs:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        total_jobs = sum(len(v) for v in clusters_by_pool.values())
+        for pool_key, cids in clusters_by_pool.items():
+            cmd = ["condor_rm"]
+            if pool_key:
+                cmd.extend(["-pool", pool_key])
+            cmd.extend(cids)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if total_jobs > 0:
+            print(f"\nInterrupted; removed {total_jobs} HTCondor job(s).", file=sys.stderr)
+        else:
+            print("\nInterrupted.", file=sys.stderr)
 
 
 class _GpuProgressTracker:
@@ -1510,9 +1586,13 @@ def _submit_and_wait_single_bench(
         if _ACTIVE_TRACKER is not None and not ev.is_set():
             _ACTIVE_TRACKER.set_status((gpu_name, arch), "building")
         ev.wait()
+        if _CANCEL_EVENT.is_set():
+            return True, None
         if rc_box[0] != 0 or not os.path.isfile(item["binary_path"]):
             _log(f"[{label}] Skipping benchmark because build {stack}-{arch} ({commit_hash[:12]}) failed.")
             return True, None
+    if _CANCEL_EVENT.is_set():
+        return True, None
     if _ACTIVE_TRACKER is not None:
         _ACTIVE_TRACKER.set_status((gpu_name, arch), "running")
 
@@ -1538,13 +1618,17 @@ def _submit_and_wait_single_bench(
     if res.returncode != 0:
         _log(f"Error submitting bench job for {label!r}: {res.stderr.strip() or res.stdout.strip()}")
         return True, None
+    cluster_id = _record_submitted_cluster(res.stdout, item["pool"])
 
-    wait_proc = subprocess.run(["condor_wait", log_path], stdout=subprocess.DEVNULL)
+    wait_rc = _run_cancellable_wait(log_path)
+    _untrack_cluster(cluster_id, item["pool"])
+    if _CANCEL_EVENT.is_set():
+        return True, None
     exit_code = _job_exit_code_from_log(log_path)
     staged_json = os.path.join(out_dir, "bench.json")
     staged_ok = False
     rows: list[dict[str, Any]] = []
-    if wait_proc.returncode == 0 and (exit_code is None or exit_code == 0) and os.path.isfile(staged_json):
+    if wait_rc == 0 and (exit_code is None or exit_code == 0) and os.path.isfile(staged_json):
         try:
             rows = _save_split_bench_json(staged_json, model_dest_jsons)
             os.unlink(staged_json)
@@ -1607,6 +1691,8 @@ def _start_parallel_builds(
 
                 wait_threads: list[threading.Thread] = []
                 for (stack, backend, arch), cfg in targets.items():
+                    if _CANCEL_EVENT.is_set():
+                        break
                     target_name = f"{stack}-{arch}"
                     output_base = cfg["output_base"]
                     cpus = cfg["cpus"]
@@ -1685,6 +1771,7 @@ def _start_parallel_builds(
                         rc_box[0] = 1
                         ev.set()
                         continue
+                    cluster_id = _record_submitted_cluster(res.stdout, pool)
 
                     def _wait_one(
                         l_path: str = log_path,
@@ -1694,11 +1781,17 @@ def _start_parallel_builds(
                         out_p: str = out_path,
                         t_name: str = target_name,
                         c_hash: str = commit_hash,
+                        cid: str | None = cluster_id,
+                        p_host: str | None = pool,
                         event: threading.Event = ev,
                         box: list[int] = rc_box,
                     ) -> None:
                         try:
-                            w_rc = subprocess.run(["condor_wait", l_path], stdout=subprocess.DEVNULL).returncode
+                            w_rc = _run_cancellable_wait(l_path)
+                            _untrack_cluster(cid, p_host)
+                            if _CANCEL_EVENT.is_set():
+                                box[0] = 1
+                                return
                             e_code = _job_exit_code_from_log(l_path)
                             staged = os.path.join(o_dir, "llama-bench")
                             if os.path.isfile(staged):
@@ -2426,6 +2519,8 @@ def _run_bench_for_commit(
             f"(stack: {stack}, arch: {arch}, {args.gpus} GPU, {args.cpus} CPUs, {request_memory_mb} MiB RAM)...",
             file=sys.stderr,
         )
+        if _CANCEL_EVENT.is_set():
+            return 1, commit_hash, []
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             print(
@@ -2433,6 +2528,7 @@ def _run_bench_for_commit(
                 file=sys.stderr,
             )
             return 1, commit_hash, []
+        cluster_id = _record_submitted_cluster(res.stdout, args.pool)
         if res.stdout.strip():
             print(f"  [{run_name}] {res.stdout.strip()}", file=sys.stderr)
 
@@ -2448,6 +2544,8 @@ def _run_bench_for_commit(
             "log_path": log_path,
             "out_path": out_path,
             "err_path": err_path,
+            "cluster_id": cluster_id,
+            "pool": args.pool,
         })
 
     if args.dry_run:
@@ -2462,15 +2560,18 @@ def _run_bench_for_commit(
     collected: list[dict[str, Any]] = list(cached_collected)
     if jobs:
         print("Waiting for HTCondor benchmark job(s) to finish...", file=sys.stderr)
-        wait_procs = [
-            (job, subprocess.Popen(["condor_wait", job["log_path"]], stdout=subprocess.DEVNULL))
-            for job in jobs
-        ]
-    else:
-        wait_procs = []
 
-    for job, proc in wait_procs:
-        wait_rc = proc.wait()
+    for job in jobs:
+        if _CANCEL_EVENT.is_set():
+            failed = True
+            break
+        try:
+            wait_rc = _run_cancellable_wait(job["log_path"])
+        finally:
+            _untrack_cluster(job.get("cluster_id"), job.get("pool"))
+        if _CANCEL_EVENT.is_set():
+            failed = True
+            break
         exit_code = _job_exit_code_from_log(job["log_path"])
         staged_json = os.path.join(job["out_dir"], "bench.json")
         staged_ok = False
@@ -2708,7 +2809,13 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         worker_collected: list[dict[str, Any]] = []
         gpu_key = (items[0]["gpu_name"], items[0]["arch"])
         for item in items:
+            if _CANCEL_EVENT.is_set():
+                worker_failed = True
+                break
             f_item, entry = _submit_and_wait_single_bench(item, build_events)
+            if _CANCEL_EVENT.is_set():
+                worker_failed = True
+                break
             if f_item:
                 worker_failed = True
             elif entry is not None:
@@ -2719,19 +2826,24 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     failed = False
     all_collected = list(all_cached)
+    pool_exec = ThreadPoolExecutor(max_workers=len(gpu_queues)) if gpu_queues else None
     try:
-        if gpu_queues:
-            with ThreadPoolExecutor(max_workers=len(gpu_queues)) as pool_exec:
-                futures = [pool_exec.submit(_run_gpu_worker, items) for items in gpu_queues.values()]
-                for fut in futures:
-                    w_failed, w_col = fut.result()
-                    if w_failed:
-                        failed = True
-                    all_collected.extend(w_col)
+        if pool_exec is not None:
+            futures = [pool_exec.submit(_run_gpu_worker, items) for items in gpu_queues.values()]
+            for fut in futures:
+                w_failed, w_col = fut.result()
+                if w_failed:
+                    failed = True
+                all_collected.extend(w_col)
+    except KeyboardInterrupt:
+        _cleanup_on_interrupt()
+        raise
     finally:
         _ACTIVE_TRACKER = None
+        if pool_exec is not None:
+            pool_exec.shutdown(wait=False, cancel_futures=True)
 
-    if coord_thread is not None:
+    if coord_thread is not None and not _CANCEL_EVENT.is_set():
         coord_thread.join()
 
     if all_collected:
@@ -2993,6 +3105,9 @@ def _submit_and_wait_compare_pair(
     with open(pair_job["submit_path"], "w", encoding="utf-8") as f:
         f.write(pair_job["submit_content"])
 
+    if _CANCEL_EVENT.is_set():
+        return True, None, None
+
     cmd = ["condor_submit"]
     if pair_job["pool"]:
         cmd.extend(["-pool", pair_job["pool"]])
@@ -3002,8 +3117,14 @@ def _submit_and_wait_compare_pair(
     if res.returncode != 0:
         _log(f"Error submitting compare job for {label!r}: {res.stderr.strip() or res.stdout.strip()}")
         return True, None, None
+    cluster_id = _record_submitted_cluster(res.stdout, pair_job["pool"])
 
-    wait_proc = subprocess.run(["condor_wait", pair_job["log_path"]], stdout=subprocess.DEVNULL)
+    try:
+        wait_rc = _run_cancellable_wait(pair_job["log_path"])
+    finally:
+        _untrack_cluster(cluster_id, pair_job["pool"])
+    if _CANCEL_EVENT.is_set():
+        return True, None, None
     exit_code = _job_exit_code_from_log(pair_job["log_path"])
 
     staged_base = os.path.join(pair_job["out_dir"], "base.json")
@@ -3012,7 +3133,7 @@ def _submit_and_wait_compare_pair(
     base_rows: list[dict[str, Any]] = []
     new_rows: list[dict[str, Any]] = []
     if (
-        wait_proc.returncode == 0
+        wait_rc == 0
         and (exit_code is None or exit_code == 0)
         and os.path.isfile(staged_base)
         and os.path.isfile(staged_new)
@@ -3236,7 +3357,13 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         w_new: list[dict[str, Any]] = []
         gpu_key = (pair_jobs[0]["gpu_name"], pair_jobs[0]["arch"])
         for pj in pair_jobs:
+            if _CANCEL_EVENT.is_set():
+                w_failed = True
+                break
             f_item, b_entry, n_entry = _submit_and_wait_compare_pair(pj, build_events)
+            if _CANCEL_EVENT.is_set():
+                w_failed = True
+                break
             if f_item:
                 w_failed = True
             else:
@@ -3249,20 +3376,25 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         return w_failed, w_base, w_new
 
     failed = False
+    pool_exec = ThreadPoolExecutor(max_workers=len(gpu_queues)) if gpu_queues else None
     try:
-        if gpu_queues:
-            with ThreadPoolExecutor(max_workers=len(gpu_queues)) as pool_exec:
-                futures = [pool_exec.submit(_run_compare_gpu_worker, items) for items in gpu_queues.values()]
-                for fut in futures:
-                    w_failed, w_base, w_new = fut.result()
-                    if w_failed:
-                        failed = True
-                    base_collected.extend(w_base)
-                    new_collected.extend(w_new)
+        if pool_exec is not None:
+            futures = [pool_exec.submit(_run_compare_gpu_worker, items) for items in gpu_queues.values()]
+            for fut in futures:
+                w_failed, w_base, w_new = fut.result()
+                if w_failed:
+                    failed = True
+                base_collected.extend(w_base)
+                new_collected.extend(w_new)
+    except KeyboardInterrupt:
+        _cleanup_on_interrupt()
+        raise
     finally:
         _ACTIVE_TRACKER = None
+        if pool_exec is not None:
+            pool_exec.shutdown(wait=False, cancel_futures=True)
 
-    if coord_thread is not None:
+    if coord_thread is not None and not _CANCEL_EVENT.is_set():
         coord_thread.join()
 
     if new_collected or base_collected:
@@ -3283,6 +3415,477 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             return 1
     elif args.cached_only:
         print("No cached benchmark results found.")
+
+    return 1 if failed else 0
+
+
+def _query_machines(pool: str | None = None) -> list[dict[str, Any]]:
+    """Query HTCondor collector for unique execute machines with total CPUs and RAM."""
+    collector = htcondor2.Collector(pool) if pool else htcondor2.Collector()
+    ads = collector.query(
+        htcondor2.AdType.Startd,
+        projection=["Machine", "TotalCpus", "DetectedCpus", "TotalMemory", "DetectedMemory"],
+    )
+    by_machine: dict[str, dict[str, Any]] = {}
+    for ad in ads:
+        machine = ad.get("Machine")
+        if not machine:
+            continue
+        cpus = ad.get("TotalCpus") or ad.get("DetectedCpus")
+        memory_mb = ad.get("TotalMemory") or ad.get("DetectedMemory")
+        if not isinstance(cpus, (int, float)) or not isinstance(memory_mb, (int, float)):
+            continue
+        m_str = str(machine)
+        cpus_int = int(cpus)
+        mem_int = int(memory_mb)
+        existing = by_machine.get(m_str)
+        if existing is None or cpus_int > existing["cpus"] or mem_int > existing["memory_mb"]:
+            by_machine[m_str] = {
+                "machine": m_str,
+                "cpus": cpus_int,
+                "memory_mb": mem_int,
+            }
+    return [by_machine[k] for k in sorted(by_machine)]
+
+
+def _parse_bench_build_metrics(metrics_path: str) -> dict[str, Any]:
+    data: dict[str, str] = {}
+    with open(metrics_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if "=" in line:
+                k, v = line.split("=", 1)
+                data[k.strip()] = v.strip()
+    wall_s = float(data["WALL"])
+    user_s = float(data.get("USER", "0") or "0")
+    sys_s = float(data.get("SYS", "0") or "0")
+    return {
+        "wall_s": wall_s,
+        "cpu_s": user_s + sys_s,
+        "cpu_model": data.get("CPU_MODEL") or "-",
+        "ram_freq_mts": data.get("RAM_FREQ") or "",
+        "ram_channels": data.get("RAM_CHANNELS") or "",
+    }
+
+
+def _print_bench_build_summary(commit_hash: str, results: list[dict[str, Any]]) -> None:
+    if not results:
+        print("No build benchmark results collected.")
+        return
+
+    ram_freq_by_machine: dict[str, str] = {}
+    ram_channels_by_machine: dict[str, str] = {}
+    for r in results:
+        if r.get("ram_freq_mts"):
+            ram_freq_by_machine.setdefault(r["machine"], str(r["ram_freq_mts"]))
+        if r.get("ram_channels"):
+            ram_channels_by_machine.setdefault(r["machine"], str(r["ram_channels"]))
+
+    backend_order = {"cpu": 0, "cuda": 1, "rocm": 2}
+    sorted_results = sorted(
+        results,
+        key=lambda r: (
+            str(r.get("cpu_model") or r["machine"]),
+            r["machine"],
+            backend_order.get(r["backend"], 9),
+            r["backend_label"],
+        ),
+    )
+
+    headers = ["CPU", "Cores", "RAM", "Backend", "Wall time [s]", "CPU time [s]"]
+    rows: list[list[str]] = []
+    for r in sorted_results:
+        freq = r.get("ram_freq_mts") or ram_freq_by_machine.get(r["machine"], "")
+        channels = r.get("ram_channels") or ram_channels_by_machine.get(r["machine"], "")
+        ram_gib = f"{r['memory_mb'] / 1024:.0f} GiB"
+        if freq and channels:
+            ram_str = f"{ram_gib} @ {channels}x {freq} MT/s"
+        elif freq:
+            ram_str = f"{ram_gib} @ {freq} MT/s"
+        else:
+            ram_str = ram_gib
+        rows.append([
+            str(r.get("cpu_model") or r["machine"]),
+            str(r["cpus"]),
+            ram_str,
+            str(r["backend_label"]),
+            f"{r['wall_s']:.2f}",
+            f"{r['cpu_s']:.2f}",
+        ])
+
+    _print_grouped_table(f"Build benchmark ({commit_hash[:12]})", headers, rows)
+
+
+def _cmd_bench_build(args: argparse.Namespace) -> int:
+    cached_only = bool(getattr(args, "cached_only", False))
+    force = bool(getattr(args, "force", False))
+    try:
+        commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            args.commit, args.repo_url, args.dir, args.dry_run or cached_only
+        )
+    except Exception as exc:
+        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        machines = _query_machines(pool=args.pool)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1
+
+    if args.machine:
+        needles = [m.lower() for m in args.machine]
+        machines = [m for m in machines if any(n in m["machine"].lower() for n in needles)]
+
+    if not machines:
+        print("Error: no matching execute machines found in HTCondor.", file=sys.stderr)
+        return 1
+
+    backend_filter = set(args.backend) if args.backend else None
+    out_base = os.path.abspath(os.path.expanduser(args.output))
+    cmake_args_str = (args.cmake_args or "").strip()
+    cmake_sig = hashlib.sha256(cmake_args_str.encode("utf-8")).hexdigest()[:8] if cmake_args_str else ""
+
+    cached_results: list[dict[str, Any]] = []
+    machine_queues: dict[str, list[dict[str, Any]]] = {}
+    for m in machines:
+        machine_name = m["machine"]
+        cpus = m["cpus"]
+        memory_mb = m["memory_mb"]
+
+        targets: list[tuple[str, str, str, list[str]]] = []
+        if backend_filter is None or "cpu" in backend_filter:
+            targets.append(("cpu", "cpu", "host", []))
+        if backend_filter is None or "cuda" in backend_filter:
+            targets.append((
+                "cuda",
+                "cuda",
+                "cuda12",
+                ["-DGGML_CUDA=ON"],
+            ))
+        if backend_filter is None or "rocm" in backend_filter:
+            targets.append((
+                "rocm",
+                "rocm",
+                "rocm72",
+                ["-DGGML_HIP=ON", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"],
+            ))
+
+        for backend, backend_label, stack, backend_cmake in targets:
+            machine_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", machine_name).strip("_")
+            backend_dir = f"{backend}_{cmake_sig}" if cmake_sig else backend
+            job_dir = os.path.join(out_base, commit_hash, machine_slug, backend_dir)
+            out_dir = os.path.join(job_dir, "out")
+            script_path = os.path.join(job_dir, "bench-build.sh")
+            submit_path = os.path.join(job_dir, "bench-build.sub")
+            log_path = os.path.join(job_dir, "bench-build.log")
+            out_path = os.path.join(job_dir, "bench-build.out")
+            err_path = os.path.join(job_dir, "bench-build.err")
+            metrics_path = os.path.join(job_dir, "metrics.txt")
+
+            loaded_cached = False
+            if (cached_only or not force) and os.path.isfile(metrics_path) and os.path.getsize(metrics_path) > 0:
+                try:
+                    parsed = _parse_bench_build_metrics(metrics_path)
+                    cached_results.append({
+                        "machine": machine_name,
+                        "cpus": cpus,
+                        "memory_mb": memory_mb,
+                        "backend": backend,
+                        "backend_label": backend_label,
+                        **parsed,
+                    })
+                    loaded_cached = True
+                except Exception:
+                    pass
+            if loaded_cached or cached_only:
+                continue
+
+            cmake_flags = [
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DGGML_NATIVE=OFF",
+                "-DGGML_CCACHE=OFF",
+                "-DCMAKE_C_COMPILER_LAUNCHER=",
+                "-DCMAKE_CXX_COMPILER_LAUNCHER=",
+                "-DCMAKE_CUDA_COMPILER_LAUNCHER=",
+                "-DCMAKE_HIP_COMPILER_LAUNCHER=",
+                *backend_cmake,
+            ]
+            if args.cmake_args:
+                cmake_flags.append(args.cmake_args.strip())
+
+            cmake_cmd = (
+                f"cmake -S {shlex.quote(local_repo_basename)} -B build -G Ninja "
+                + " ".join(cmake_flags)
+            )
+            build_cmd = f"cmake --build build -j {cpus}"
+
+            script_lines = [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                "export PATH",
+                "export CCACHE_DISABLE=1",
+                "unset CCACHE_DIR CCACHE_BASEDIR CCACHE_NOHASHDIR || true",
+                "",
+                "mkdir -p out",
+                '[ -d /usr/local/cuda/bin ] && export PATH="/usr/local/cuda/bin:$PATH"',
+                '[ -d /opt/rocm/bin ] && export PATH="/opt/rocm/bin:$PATH"',
+                *(
+                    [
+                        'if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 ] && [ ! -e /usr/lib64/libcuda.so.1 ] && ! ldconfig -p 2>/dev/null | grep -q \'libcuda\\.so\\.1\'; then',
+                        '    mkdir -p "$PWD/.cuda_stubs"',
+                        '    ln -sf /usr/local/cuda/lib64/stubs/libcuda.so "$PWD/.cuda_stubs/libcuda.so.1"',
+                        '    export LD_LIBRARY_PATH="$PWD/.cuda_stubs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+                        '    export LDFLAGS="-Wl,-rpath-link,$PWD/.cuda_stubs${LDFLAGS:+ $LDFLAGS}"',
+                        "fi",
+                    ]
+                    if backend == "cuda"
+                    else []
+                ),
+                "",
+                'CPU_MODEL=$(awk -F: \'/^model name[[:space:]]*:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }\' /proc/cpuinfo || true)',
+                'RAM_FREQ=$(udevadm info -e 2>/dev/null | sed -n \'s/^E: MEMORY_DEVICE_[0-9]*_CONFIGURED_SPEED_MTS=//p\' | head -n 1 || true)',
+                'if [ -z "$RAM_FREQ" ]; then',
+                '    RAM_FREQ=$(udevadm info -e 2>/dev/null | sed -n \'s/^E: MEMORY_DEVICE_[0-9]*_SPEED_MTS=//p\' | head -n 1 || true)',
+                "fi",
+                """RAM_CHANNELS=$(udevadm info -e 2>/dev/null | awk '
+/^E: MEMORY_DEVICE_[0-9]+_/ {
+    line = substr($0, 4)
+    eq = index(line, "=")
+    if (eq == 0) next
+    key = substr(line, 1, eq - 1)
+    val = substr(line, eq + 1)
+    sub(/^MEMORY_DEVICE_/, "", key)
+    us = index(key, "_")
+    idx = substr(key, 1, us - 1)
+    prop = substr(key, us + 1)
+    if (prop == "SIZE") size[idx] = val + 0
+    else if (prop == "BANK_LOCATOR") bank[idx] = val
+    else if (prop == "LOCATOR") loc[idx] = val
+    else if (prop == "CONFIGURED_SPEED_MTS") cfg_spd[idx] = val + 0
+    else if (prop == "SPEED_MTS") spd[idx] = val + 0
+    idxs[idx] = 1
+}
+END {
+    for (idx in idxs) {
+        if (size[idx] <= 0 && cfg_spd[idx] <= 0 && spd[idx] <= 0) continue
+        b = bank[idx]
+        l = loc[idx]
+        ch = ""
+        if (tolower(b) ~ /channel|ch[0-9]/) {
+            ch = b
+            gsub(/[_-]?[Dd][Ii][Mm][Mm][0-9]+$/, "", ch)
+            gsub(/[_-]?[Ss][Ll][Oo][Tt][0-9]+$/, "", ch)
+        } else if (tolower(l) ~ /channel/) {
+            ch = l
+            gsub(/[_-]?[Dd][Ii][Mm][Mm][0-9]+$/, "", ch)
+        } else if (match(l, /DIMM[_-]?[A-Z][0-9]+/)) {
+            s = substr(l, RSTART, RLENGTH)
+            sub(/^DIMM[_-]?/, "", s)
+            ch = substr(s, 1, 1)
+            if (b ~ /P[0-9]+|Node[0-9]+/) ch = b ":" ch
+        } else if (b != "") {
+            ch = b
+        } else {
+            ch = "dev_" idx
+        }
+        seen[ch] = 1
+    }
+    n = 0
+    for (c in seen) n++
+    if (n > 0) print n
+}' || true)""",
+                "",
+                "export TIMEFORMAT=$'WALL=%R\\nUSER=%U\\nSYS=%S'",
+                "{ time {",
+                f"    {cmake_cmd}",
+                f"    {build_cmd}",
+                "}; } 2> >(tee out/time.txt >&2)",
+                "",
+                "{",
+                "    cat out/time.txt",
+                '    printf "CPU_MODEL=%s\\n" "$CPU_MODEL"',
+                '    printf "RAM_FREQ=%s\\n" "$RAM_FREQ"',
+                '    printf "RAM_CHANNELS=%s\\n" "$RAM_CHANNELS"',
+                "} > out/metrics.txt",
+                "",
+            ]
+            script_content = "\n".join(script_lines)
+
+            submit_lines: list[str] = []
+            if stack in DOCKER_STACKS:
+                submit_lines.extend([
+                    "universe = docker",
+                    f"docker_image = {DOCKER_STACKS[stack]}",
+                ])
+            submit_lines.extend([
+                f"executable = {script_path}",
+                "should_transfer_files = YES",
+                "when_to_transfer_output = ON_EXIT",
+                f"transfer_input_files = {repo_dir}",
+                "transfer_output_files = out",
+                f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
+                f"output = {out_path}",
+                f"error = {err_path}",
+                f"log = {log_path}",
+                f'requirements = Machine == "{_classad_escape(machine_name)}"',
+                f"request_cpus = {cpus}",
+                f"request_memory = {memory_mb}",
+                "request_disk = 15G",
+                "queue",
+            ])
+            submit_content = "\n".join(submit_lines) + "\n"
+
+            machine_queues.setdefault(machine_name, []).append({
+                "machine": machine_name,
+                "cpus": cpus,
+                "memory_mb": memory_mb,
+                "backend": backend,
+                "backend_label": backend_label,
+                "stack": stack,
+                "label": f"{machine_name}/{backend}",
+                "job_dir": job_dir,
+                "out_dir": out_dir,
+                "script_path": script_path,
+                "submit_path": submit_path,
+                "log_path": log_path,
+                "out_path": out_path,
+                "err_path": err_path,
+                "metrics_path": metrics_path,
+                "script_content": script_content,
+                "submit_content": submit_content,
+                "pool": args.pool,
+            })
+
+    if not machine_queues and not cached_results:
+        if cached_only:
+            print("No cached build benchmark results found.")
+            return 0
+        print("Error: no matching build benchmark jobs to run.", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        if not machine_queues:
+            print("All matching build benchmarks are already cached.")
+            return 0
+        for job in [j for q in machine_queues.values() for j in q]:
+            print(f"=== [{job['label']}] submit description ({job['submit_path']}) ===")
+            print(job["submit_content"], end="")
+            print(f"=== [{job['label']}] bench-build script ({job['script_path']}) ===")
+            print(job["script_content"], end="")
+        return 0
+
+    global _ACTIVE_TRACKER
+    tracker: _GpuProgressTracker | None = None
+    if machine_queues:
+        tracker = _GpuProgressTracker({(m, ""): len(q) for m, q in machine_queues.items()})
+        _ACTIVE_TRACKER = tracker
+        tracker.start()
+
+    def _run_machine_worker(jobs: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+        w_failed = False
+        w_results: list[dict[str, Any]] = []
+        m_key = (jobs[0]["machine"], "")
+        tracker.set_status(m_key, "running")
+        for job in jobs:
+            if _CANCEL_EVENT.is_set():
+                w_failed = True
+                break
+            os.makedirs(job["job_dir"], exist_ok=True)
+            for stale in (job["log_path"], job["out_path"], job["err_path"], job["metrics_path"]):
+                if os.path.exists(stale):
+                    os.unlink(stale)
+            with open(job["script_path"], "w", encoding="utf-8") as f:
+                f.write(job["script_content"])
+            os.chmod(job["script_path"], 0o755)
+            with open(job["submit_path"], "w", encoding="utf-8") as f:
+                f.write(job["submit_content"])
+
+            cmd = ["condor_submit"]
+            if job["pool"]:
+                cmd.extend(["-pool", job["pool"]])
+            cmd.append(job["submit_path"])
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                _log(f"[{job['label']}] Error submitting job: {res.stderr.strip() or res.stdout.strip()}")
+                w_failed = True
+                tracker.advance(m_key, failed=True)
+                continue
+            cluster_id = _record_submitted_cluster(res.stdout, job["pool"])
+
+            try:
+                w_rc = _run_cancellable_wait(job["log_path"])
+            finally:
+                _untrack_cluster(cluster_id, job["pool"])
+            if _CANCEL_EVENT.is_set():
+                w_failed = True
+                break
+            e_code = _job_exit_code_from_log(job["log_path"])
+            staged = os.path.join(job["out_dir"], "metrics.txt")
+            if os.path.isfile(staged):
+                os.replace(staged, job["metrics_path"])
+            staged_time = os.path.join(job["out_dir"], "time.txt")
+            if os.path.exists(staged_time):
+                os.unlink(staged_time)
+            if os.path.isdir(job["out_dir"]):
+                try:
+                    os.rmdir(job["out_dir"])
+                except OSError:
+                    pass
+
+            if w_rc != 0 or (e_code is not None and e_code != 0) or not os.path.isfile(job["metrics_path"]):
+                _log(
+                    f"[{job['label']}] FAILED (exit_code={e_code}). "
+                    f"Check {job['err_path']} and {job['out_path']}."
+                )
+                w_failed = True
+                tracker.advance(m_key, failed=True)
+                continue
+
+            try:
+                parsed = _parse_bench_build_metrics(job["metrics_path"])
+                w_results.append({
+                    "machine": job["machine"],
+                    "cpus": job["cpus"],
+                    "memory_mb": job["memory_mb"],
+                    "backend": job["backend"],
+                    "backend_label": job["backend_label"],
+                    **parsed,
+                })
+                tracker.advance(m_key, failed=False)
+            except Exception as exc:
+                _log(f"[{job['label']}] FAILED to parse {job['metrics_path']}: {exc}")
+                w_failed = True
+                tracker.advance(m_key, failed=True)
+        return w_failed, w_results
+
+    failed = False
+    collected_results: list[dict[str, Any]] = list(cached_results)
+    pool_exec = ThreadPoolExecutor(max_workers=len(machine_queues)) if machine_queues else None
+    try:
+        if pool_exec is not None:
+            futures = [pool_exec.submit(_run_machine_worker, jobs) for jobs in machine_queues.values()]
+            for fut in futures:
+                w_failed, w_res = fut.result()
+                if w_failed:
+                    failed = True
+                collected_results.extend(w_res)
+    except KeyboardInterrupt:
+        _cleanup_on_interrupt()
+        raise
+    finally:
+        _ACTIVE_TRACKER = None
+        if pool_exec is not None:
+            pool_exec.shutdown(wait=False, cancel_futures=True)
+
+    if collected_results:
+        print()
+        _emit_markdown_summary(
+            _print_bench_build_summary,
+            commit_hash,
+            collected_results,
+            out_path=os.path.abspath(os.path.expanduser(args.markdown_out)) if args.markdown_out else None,
+        )
 
     return 1 if failed else 0
 
@@ -3717,6 +4320,76 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_bench_options(compare_parser)
 
+    bench_build_parser = subparsers.add_parser(
+        "bench-build",
+        help="Benchmark full non-native llama.cpp build times across entire HTCondor machines.",
+    )
+    bench_build_parser.add_argument(
+        "commit",
+        help="llama.cpp commit SHA, tag, branch, or pr<N> to benchmark.",
+    )
+    bench_build_parser.add_argument(
+        "--machine",
+        action="append",
+        default=None,
+        help="Case-insensitive substring matched against HTCondor Machine name (repeatable).",
+    )
+    bench_build_parser.add_argument(
+        "--backend",
+        action="append",
+        choices=["cpu", "cuda", "rocm"],
+        default=None,
+        help="Backend build(s) to benchmark (default: cpu, cuda, and rocm).",
+    )
+    bench_build_parser.add_argument(
+        "--cmake-args",
+        default=None,
+        help="Additional CMake arguments.",
+    )
+    bench_build_parser.add_argument(
+        "--dir",
+        "--repo",
+        dest="dir",
+        default=DEFAULT_REPO_DIR,
+        help=f"Local directory for llama.cpp checkout (default: {DEFAULT_REPO_DIR}).",
+    )
+    bench_build_parser.add_argument(
+        "--repo-url",
+        default=DEFAULT_REPO_URL,
+        help=f"Git repository URL for llama.cpp (default: {DEFAULT_REPO_URL}).",
+    )
+    bench_build_parser.add_argument(
+        "-o",
+        "--output",
+        default=DEFAULT_BENCH_BUILD_DIR,
+        help=f"Base directory for build benchmark artifacts (default: {DEFAULT_BENCH_BUILD_DIR}).",
+    )
+    bench_build_parser.add_argument(
+        "--out",
+        dest="markdown_out",
+        default=None,
+        help="Write markdown summary table to this file.",
+    )
+    bench_build_parser.add_argument(
+        "--pool",
+        help="HTCondor collector host (defaults to configured pool).",
+    )
+    bench_build_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-run build benchmarks even if cached results already exist.",
+    )
+    bench_build_parser.add_argument(
+        "--cached-only",
+        action="store_true",
+        help="Skip HTCondor and print summary from locally cached build benchmark results.",
+    )
+    bench_build_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print generated submit descriptions and scripts without submitting.",
+    )
+
     return parser
 
 
@@ -3762,15 +4435,21 @@ def main(argv: list[str] | None = None) -> int:
             args._bench_cases = cfg["benchmarks"]
             args._cli_dests = cli_dests
 
-    if args.command == "shell":
-        return _cmd_shell(args)
-    if args.command == "build":
-        return _cmd_build(args)
-    if args.command == "bench":
-        return _cmd_bench(args)
-    if args.command == "compare":
-        return _cmd_compare(args)
-    return _cmd_list(args)
+    try:
+        if args.command == "shell":
+            return _cmd_shell(args)
+        if args.command == "build":
+            return _cmd_build(args)
+        if args.command == "bench-build":
+            return _cmd_bench_build(args)
+        if args.command == "bench":
+            return _cmd_bench(args)
+        if args.command == "compare":
+            return _cmd_compare(args)
+        return _cmd_list(args)
+    except KeyboardInterrupt:
+        _cleanup_on_interrupt()
+        return 130
 
 
 if __name__ == "__main__":
