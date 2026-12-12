@@ -1,0 +1,14 @@
+model = ["/local/shared/llama_3.2-1b-q4_0.gguf", "/local/shared/qwen_3-4b-q4_0.gguf", "/local/shared/gemma-2b-q4_0.gguf"]
+# model = ["/local/shared/llama_3.2-1b-q4_0.gguf"]
+depth = 16384
+ubatch = "512,1-256*2"
+sleep = 30
+runs = 4
+gpu = ["8060s graphics", "rx 9060 xt"]
+drop-reps = 0
+
+[benchmarks.q4_0]
+bench-args = "-p 512 -n 0 -r 1 -ctk q4_0 -ctv q4_0"
+
+[benchmarks.q8_0]
+bench-args = "-p 512 -n 0 -r 1 -ctk q8_0 -ctv q8_0"
