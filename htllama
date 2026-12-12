@@ -1014,9 +1014,10 @@ def _sort_gpu_group_key(group_key: tuple[str, ...]) -> tuple[Any, ...]:
 
 
 def _sort_row_key(row_key: tuple[str, ...]) -> tuple[Any, ...]:
-    model, test_name, ubatch = row_key
+    model, test_name, kv_type, ubatch = row_key
+    kv_key = (0, kv_type) if kv_type == "f16/f16" else (1, kv_type)
     ubatch_key: tuple[int, int | str] = (0, int(ubatch)) if ubatch.isdigit() else (1, ubatch)
-    return (model, test_name, ubatch_key)
+    return (model, test_name, kv_key, ubatch_key)
 
 
 def _extract_bench_rows(
@@ -1025,7 +1026,7 @@ def _extract_bench_rows(
 ) -> list[tuple[tuple[str, str, str, str], tuple[str, ...], float | None, float | None, list[tuple[str, float]]]]:
     """Aggregate benchmark rows across runs using median runtime (ns) converted to t/s.
 
-    Returns [((gpu_name, arch, gpu_clocks, mem_clocks), (model, test_name, ubatch), median_ts, None, [(label, ts), ...]), ...].
+    Returns [((gpu_name, arch, gpu_clocks, mem_clocks), (model, test_name, kv_type, ubatch), median_ts, None, [(label, ts), ...]), ...].
     """
     agg: dict[tuple[tuple[str, str, str, str], tuple[str, ...]], dict[str, Any]] = {}
     ordered_keys: list[tuple[tuple[str, str, str, str], tuple[str, ...]]] = []
@@ -1041,6 +1042,9 @@ def _extract_bench_rows(
         for row in entry["rows"]:
             model = str(row.get("model_type") or os.path.basename(row.get("model_filename", "-")))
             ubatch = str(row.get("n_ubatch") if row.get("n_ubatch") is not None else "-")
+            type_k = str(row.get("type_k") or "f16").lower()
+            type_v = str(row.get("type_v") or "f16").lower()
+            kv_type = f"{type_k}/{type_v}"
             n_prompt = int(row.get("n_prompt", 0) or 0)
             n_gen = int(row.get("n_gen", 0) or 0)
             n_depth = int(row.get("n_depth", 0) or 0)
@@ -1055,7 +1059,7 @@ def _extract_bench_rows(
                 test_name = f"{test_name} @ d{n_depth}"
 
             group_key = (gpu_name, arch, gpu_clocks, mem_clocks)
-            row_key: tuple[str, ...] = (model, test_name, ubatch)
+            row_key: tuple[str, ...] = (model, test_name, kv_type, ubatch)
             full_key = (group_key, row_key)
             if full_key not in agg:
                 ordered_keys.append(full_key)
@@ -1170,21 +1174,27 @@ def _print_bench_summary(
         print("Benchmark JSON files contained no test rows.")
         return
 
-    headers = ["Model", "Test", "Batch size", "Sample", "t/s"] if per_sample else ["Model", "Test", "Batch size", "t/s"]
-    groups: dict[tuple[str, str, str, str], list[list[str]]] = {}
+    groups_raw: dict[tuple[str, str, str, str], list[tuple[tuple[str, ...], list[str]]]] = {}
     for group_key, row_key, avg_ts, stddev_ts, samples_ts in extracted:
         if per_sample:
             if samples_ts:
                 for sample_label, val in samples_ts:
-                    groups.setdefault(group_key, []).append([*row_key, sample_label, _format_ts(val, None)])
+                    groups_raw.setdefault(group_key, []).append((row_key, [sample_label, _format_ts(val, None)]))
             else:
-                groups.setdefault(group_key, []).append([*row_key, "-", "-"])
+                groups_raw.setdefault(group_key, []).append((row_key, ["-", "-"]))
         else:
-            groups.setdefault(group_key, []).append([*row_key, _format_ts(avg_ts, stddev_ts)])
+            groups_raw.setdefault(group_key, []).append((row_key, [_format_ts(avg_ts, stddev_ts)]))
 
-    for idx, (group_key, rows) in enumerate(sorted(groups.items(), key=lambda item: _sort_gpu_group_key(item[0]))):
+    for idx, (group_key, items) in enumerate(sorted(groups_raw.items(), key=lambda item: _sort_gpu_group_key(item[0]))):
         if idx > 0:
             print()
+        show_kv = any(rk[2] != "f16/f16" for rk, _ in items)
+        prefix = ["Model", "Test", "KV cache", "Batch size"] if show_kv else ["Model", "Test", "Batch size"]
+        headers = [*prefix, "Sample", "t/s"] if per_sample else [*prefix, "t/s"]
+        rows = [
+            ([rk[0], rk[1], rk[2], rk[3], *tail] if show_kv else [rk[0], rk[1], rk[3], *tail])
+            for rk, tail in items
+        ]
         _print_grouped_table(_pretty_gpu_name(*group_key), headers, rows)
 
 
@@ -1220,14 +1230,7 @@ def _print_compare_summary(
 
     ordered_keys.sort(key=lambda fk: (_sort_gpu_group_key(fk[0]), _sort_row_key(fk[1])))
 
-    prefix_headers = ["Model", "Test", "Batch size", "Sample"] if per_sample else ["Model", "Test", "Batch size"]
-    headers = [
-        *prefix_headers,
-        f"Base ({base_hash[:8]})",
-        f"Compare ({new_hash[:8]})",
-        "Diff",
-    ]
-    groups: dict[tuple[str, str, str, str], list[list[str]]] = {}
+    groups_raw: dict[tuple[str, str, str, str], list[tuple[tuple[str, ...], list[str]]]] = {}
     for fk in ordered_keys:
         group_key, row_key = fk
         base_avg, base_std, base_samples = base_map.get(fk, (None, None, []))
@@ -1237,7 +1240,7 @@ def _print_compare_summary(
             new_by_lbl = dict(new_samples)
             all_labels = list(dict.fromkeys([*(lbl for lbl, _ in base_samples), *(lbl for lbl, _ in new_samples)]))
             if not all_labels:
-                groups.setdefault(group_key, []).append([*row_key, "-", "-", "-", "-"])
+                groups_raw.setdefault(group_key, []).append((row_key, ["-", "-", "-", "-"]))
             else:
                 for lbl in all_labels:
                     b_val = base_by_lbl.get(lbl)
@@ -1247,29 +1250,38 @@ def _print_compare_summary(
                         diff_str = f"{pct:+.2f}%"
                     else:
                         diff_str = "-"
-                    groups.setdefault(group_key, []).append([
-                        *row_key,
-                        lbl,
-                        _format_ts(b_val, None),
-                        _format_ts(n_val, None),
-                        diff_str,
-                    ])
+                    groups_raw.setdefault(group_key, []).append((
+                        row_key,
+                        [lbl, _format_ts(b_val, None), _format_ts(n_val, None), diff_str],
+                    ))
         else:
             if base_avg is not None and new_avg is not None and base_avg > 0:
                 pct = ((new_avg - base_avg) / base_avg) * 100.0
                 diff_str = f"{pct:+.2f}%"
             else:
                 diff_str = "-"
-            groups.setdefault(group_key, []).append([
-                *row_key,
-                _format_ts(base_avg, base_std),
-                _format_ts(new_avg, new_std),
-                diff_str,
-            ])
+            groups_raw.setdefault(group_key, []).append((
+                row_key,
+                [_format_ts(base_avg, base_std), _format_ts(new_avg, new_std), diff_str],
+            ))
 
-    for idx, (group_key, rows) in enumerate(sorted(groups.items(), key=lambda item: _sort_gpu_group_key(item[0]))):
+    for idx, (group_key, items) in enumerate(sorted(groups_raw.items(), key=lambda item: _sort_gpu_group_key(item[0]))):
         if idx > 0:
             print()
+        show_kv = any(rk[2] != "f16/f16" for rk, _ in items)
+        prefix = ["Model", "Test", "KV cache", "Batch size"] if show_kv else ["Model", "Test", "Batch size"]
+        if per_sample:
+            prefix = [*prefix, "Sample"]
+        headers = [
+            *prefix,
+            f"Base ({base_hash[:8]})",
+            f"Compare ({new_hash[:8]})",
+            "Diff",
+        ]
+        rows = [
+            ([rk[0], rk[1], rk[2], rk[3], *tail] if show_kv else [rk[0], rk[1], rk[3], *tail])
+            for rk, tail in items
+        ]
         _print_grouped_table(_pretty_gpu_name(*group_key), headers, rows)
 
 
@@ -1312,6 +1324,55 @@ def _format_nvidia_clock_range(val: Any, flag_name: str) -> str | None:
     return f"{nums[0]},{nums[1]}"
 
 
+def _resolve_kv_cache_pairs(args: argparse.Namespace) -> list[tuple[str | None, str | None]]:
+    raw_combos = getattr(args, "cache_types", None)
+    if raw_combos is not None:
+        if isinstance(raw_combos, str):
+            items: list[Any] = [p.strip() for p in raw_combos.split(",") if p.strip()]
+        elif isinstance(raw_combos, list):
+            items = raw_combos
+        else:
+            raise ValueError("cache-types must be a list of '<k>/<v>' strings or [k, v] pairs.")
+        if not items:
+            raise ValueError("cache-types cannot be empty.")
+        pairs: list[tuple[str | None, str | None]] = []
+        for item in items:
+            if isinstance(item, list):
+                if len(item) == 1:
+                    k = str(item[0]).strip().lower()
+                    v = k
+                elif len(item) == 2:
+                    k = str(item[0]).strip().lower()
+                    v = str(item[1]).strip().lower()
+                else:
+                    raise ValueError(f"Invalid cache-types entry {item!r}: expected 1 or 2 type names.")
+            elif isinstance(item, str):
+                text = item.strip().lower()
+                if "/" in text:
+                    parts = [p.strip() for p in text.split("/", 1)]
+                    if not parts[0] or not parts[1]:
+                        raise ValueError(f"Invalid cache-types entry {item!r}.")
+                    k, v = parts[0], parts[1]
+                elif ":" in text:
+                    parts = [p.strip() for p in text.split(":", 1)]
+                    if not parts[0] or not parts[1]:
+                        raise ValueError(f"Invalid cache-types entry {item!r}.")
+                    k, v = parts[0], parts[1]
+                else:
+                    k = v = text
+            else:
+                raise ValueError(f"Invalid cache-types entry {item!r}.")
+            if not k or not v:
+                raise ValueError(f"Invalid cache-types entry {item!r}.")
+            if (k, v) not in pairs:
+                pairs.append((k, v))
+        return pairs
+
+    ctk = _format_bench_list_param(getattr(args, "cache_type_k", None))
+    ctv = _format_bench_list_param(getattr(args, "cache_type_v", None))
+    return [(ctk.lower() if ctk else None, ctv.lower() if ctv else None)]
+
+
 def _bench_params_sig(
     models: list[str],
     depth_str: str | None,
@@ -1320,6 +1381,8 @@ def _bench_params_sig(
     bench_args: str | None,
     gpu_clocks: str | None = None,
     mem_clocks: str | None = None,
+    cache_type_k: str | None = None,
+    cache_type_v: str | None = None,
 ) -> tuple[str, str]:
     d_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", depth_str).strip("_") if depth_str is not None else "default"
     ub_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", ubatch_str).strip("_") if ubatch_str is not None else "default"
@@ -1334,6 +1397,10 @@ def _bench_params_sig(
         payload_dict["gpu_clocks"] = gpu_clocks
     if mem_clocks is not None:
         payload_dict["mem_clocks"] = mem_clocks
+    if cache_type_k is not None:
+        payload_dict["ctk"] = cache_type_k
+    if cache_type_v is not None:
+        payload_dict["ctv"] = cache_type_v
     payload = json.dumps(payload_dict, sort_keys=True)
     sig = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
     return f"d-{d_slug}_ub-{ub_slug}_{sig}", sig
@@ -1351,11 +1418,21 @@ def _bench_model_cache_path(
     run_index: int | None,
     gpu_clocks: str | None = None,
     mem_clocks: str | None = None,
+    cache_type_k: str | None = None,
+    cache_type_v: str | None = None,
 ) -> str:
     exp_model = os.path.expanduser(model)
     model_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(exp_model)).strip("_") or "model"
     params_slug, _ = _bench_params_sig(
-        [exp_model], depth_str, ubatch_str, ngl, bench_args, gpu_clocks=gpu_clocks, mem_clocks=mem_clocks
+        [exp_model],
+        depth_str,
+        ubatch_str,
+        ngl,
+        bench_args,
+        gpu_clocks=gpu_clocks,
+        mem_clocks=mem_clocks,
+        cache_type_k=cache_type_k,
+        cache_type_v=cache_type_v,
     )
     parts = [bench_base, commit_hash, run_name, f"{model_slug}_{params_slug}"]
     if run_index is not None:
@@ -1758,6 +1835,7 @@ def _prepare_bench_plan(
     try:
         gpu_clocks_str = _format_nvidia_clock_range(getattr(args, "gpu_clocks", None), "--gpu-clocks")
         mem_clocks_str = _format_nvidia_clock_range(getattr(args, "mem_clocks", None), "--mem-clocks")
+        kv_pairs = _resolve_kv_cache_pairs(args)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1, [], [], {}
@@ -1780,6 +1858,7 @@ def _prepare_bench_plan(
             base_label = f"{base_label}#run_{run_index}"
 
         for m in models:
+          for ctk, ctv in kv_pairs:
             dest_json = _bench_model_cache_path(
                 bench_base,
                 commit_hash,
@@ -1792,6 +1871,8 @@ def _prepare_bench_plan(
                 run_index,
                 gpu_clocks=eff_gpu_clocks,
                 mem_clocks=eff_mem_clocks,
+                cache_type_k=ctk,
+                cache_type_v=ctv,
             )
             loaded_cached = False
             if (cached_only or not args.force) and os.path.isfile(dest_json) and os.path.getsize(dest_json) > 0:
@@ -1806,6 +1887,8 @@ def _prepare_bench_plan(
                             "arch": arch,
                             "gpu_name": gpu_name,
                             "model": m,
+                            "cache_type_k": ctk,
+                            "cache_type_v": ctv,
                             "run_index": run_index if run_index is not None else 1,
                             "drop_reps": args.drop_reps,
                             "gpu_clocks": eff_gpu_clocks,
@@ -1832,6 +1915,8 @@ def _prepare_bench_plan(
                 args.bench_args,
                 gpu_clocks=eff_gpu_clocks,
                 mem_clocks=eff_mem_clocks,
+                cache_type_k=ctk,
+                cache_type_v=ctv,
             )
             job_subdir = f"{model_slug}_{params_subdir}"
             case_parts = [case_name, run_name, job_subdir] if case_name else [run_name, job_subdir]
@@ -1848,6 +1933,10 @@ def _prepare_bench_plan(
                 bench_cmd_parts.extend(["-d", shlex.quote(depth_str)])
             if ubatch_str is not None:
                 bench_cmd_parts.extend(["-ub", shlex.quote(ubatch_str)])
+            if ctk is not None:
+                bench_cmd_parts.extend(["-ctk", shlex.quote(ctk)])
+            if ctv is not None:
+                bench_cmd_parts.extend(["-ctv", shlex.quote(ctv)])
             if args.bench_args:
                 bench_cmd_parts.append(args.bench_args.strip())
             bench_cmd_line = " ".join(bench_cmd_parts) + " > out/bench.json"
@@ -1958,6 +2047,8 @@ def _prepare_bench_plan(
                 "arch": arch,
                 "gpu_name": gpu_name,
                 "model": m,
+                "cache_type_k": ctk,
+                "cache_type_v": ctv,
                 "gpus": args.gpus,
                 "cpus": args.cpus,
                 "request_memory_mb": request_memory_mb,
@@ -2445,6 +2536,13 @@ CONFIG_KEY_ALIASES: dict[str, str] = {
     "d": "depth",
     "n_ubatch": "ubatch",
     "ub": "ubatch",
+    "ctk": "cache_type_k",
+    "type_k": "cache_type_k",
+    "ctv": "cache_type_v",
+    "type_v": "cache_type_v",
+    "kv_cache_types": "cache_types",
+    "kv_types": "cache_types",
+    "cache_type": "cache_types",
     "gpu_clock": "gpu_clocks",
     "lgc": "gpu_clocks",
     "mem_clock": "mem_clocks",
@@ -2456,7 +2554,7 @@ CONFIG_KEY_ALIASES: dict[str, str] = {
     "rerun": "force",
     "detach": "no_wait",
 }
-CONFIG_LIST_KEYS = {"model", "stack", "gpu", "exclude_gpu", "arch"}
+CONFIG_LIST_KEYS = {"model", "stack", "gpu", "exclude_gpu", "arch", "cache_types"}
 
 
 def _normalize_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
@@ -3031,10 +3129,22 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             if rc_b != 0:
                 return rc_b
 
-            new_by_km = {(it["stack"], it["arch"], it["gpu_name"], it["model"]): it for it in pending_n}
-            base_by_km = {(it["stack"], it["arch"], it["gpu_name"], it["model"]): it for it in pending_b}
-            cached_new_by_km = {(e["stack"], e["arch"], e["gpu_name"], e["model"]): e for e in cached_n}
-            cached_base_by_km = {(e["stack"], e["arch"], e["gpu_name"], e["model"]): e for e in cached_b}
+            new_by_km = {
+                (it["stack"], it["arch"], it["gpu_name"], it["model"], it.get("cache_type_k") or "", it.get("cache_type_v") or ""): it
+                for it in pending_n
+            }
+            base_by_km = {
+                (it["stack"], it["arch"], it["gpu_name"], it["model"], it.get("cache_type_k") or "", it.get("cache_type_v") or ""): it
+                for it in pending_b
+            }
+            cached_new_by_km = {
+                (e["stack"], e["arch"], e["gpu_name"], e["model"], e.get("cache_type_k") or "", e.get("cache_type_v") or ""): e
+                for e in cached_n
+            }
+            cached_base_by_km = {
+                (e["stack"], e["arch"], e["gpu_name"], e["model"], e.get("cache_type_k") or "", e.get("cache_type_v") or ""): e
+                for e in cached_b
+            }
 
             all_kms = list(dict.fromkeys([
                 *cached_new_by_km.keys(),
@@ -3059,26 +3169,29 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                 n_item = new_by_km.get(km)
                 b_item = base_by_km.get(km)
                 if n_item is None or b_item is None:
-                    # One side was cached without --force while the other was missing: force-plan both for this model.
+                    # One side was cached without --force while the other was missing: force-plan both for this model/kv.
                     pair_args = copy.copy(case_args)
                     pair_args.model = [km[3]]
+                    pair_args.cache_types = None
+                    pair_args.cache_type_k = km[4] or None
+                    pair_args.cache_type_v = km[5] or None
                     pair_args.force = True
                     if n_item is None:
                         _, _, p_n, b_n = _prepare_bench_plan(new_hash, pair_args, run_index=run_index, case_name=case_name)
                         n_item = next(
                             it for it in p_n
-                            if (it["stack"], it["arch"], it["gpu_name"], it["model"]) == km
+                            if (it["stack"], it["arch"], it["gpu_name"], it["model"], it.get("cache_type_k") or "", it.get("cache_type_v") or "") == km
                         )
                         builds_n.update(b_n)
                     if b_item is None:
                         _, _, p_b, b_b = _prepare_bench_plan(base_hash, pair_args, run_index=run_index, case_name=case_name)
                         b_item = next(
                             it for it in p_b
-                            if (it["stack"], it["arch"], it["gpu_name"], it["model"]) == km
+                            if (it["stack"], it["arch"], it["gpu_name"], it["model"], it.get("cache_type_k") or "", it.get("cache_type_v") or "") == km
                         )
                         builds_b.update(b_b)
 
-                stack, arch, gpu_name, _ = km
+                stack, arch, gpu_name, _, _, _ = km
                 backend = n_item["backend"]
                 if (stack, backend, arch) in builds_n:
                     needed_builds_by_commit.setdefault(new_hash, {}).setdefault((stack, backend, arch), builds_n[(stack, backend, arch)])
@@ -3430,6 +3543,26 @@ def _build_parser() -> argparse.ArgumentParser:
             dest="ubatch",
             default=None,
             help="Physical batch size (-ub passed to llama-bench).",
+        )
+        p.add_argument(
+            "-ctk",
+            "--cache-type-k",
+            dest="cache_type_k",
+            default=None,
+            help="KV cache K quantization type (-ctk passed to llama-bench).",
+        )
+        p.add_argument(
+            "-ctv",
+            "--cache-type-v",
+            dest="cache_type_v",
+            default=None,
+            help="KV cache V quantization type (-ctv passed to llama-bench).",
+        )
+        p.add_argument(
+            "--cache-types",
+            action="append",
+            default=None,
+            help="KV cache K/V type combination (repeatable, e.g. q8_0/q8_0 or q4_0/f16).",
         )
         p.add_argument(
             "--bench-args",

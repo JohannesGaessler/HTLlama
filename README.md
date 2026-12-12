@@ -78,6 +78,8 @@ Options:
 - `-ngl`, `--n-gpu-layers <N>` — `-ngl` passed to `llama-bench`
 - `-d`, `--depth`, `--n-depth <spec>` — context depth (`-d` passed to `llama-bench`; also `depth` in TOML)
 - `-ub`, `--ubatch`, `--n-ubatch <spec>` — physical batch size (`-ub` passed to `llama-bench`; also `ubatch` in TOML)
+- `-ctk`, `--cache-type-k <spec>`, `-ctv`, `--cache-type-v <spec>` — KV cache K/V types (`-ctk`/`-ctv` passed to `llama-bench`; also `cache-type-k`/`cache-type-v` in TOML)
+- `--cache-types <k/v>` — explicit KV cache K/V type combinations (repeatable, or TOML `cache-types = ["f16/f16", "q8_0/q8_0", "q4_0/q4_0"]`)
 - `--bench-args <args>` — additional `llama-bench` arguments
 - `--gpu-clocks <spec>` — NVIDIA GPU graphics clock lock range in MHz (`<mhz>`, `<min>,<max>`, or TOML `[min, max]` passed to `nvidia-smi -lgc`; requires host hook)
 - `--mem-clocks <spec>` — NVIDIA GPU memory clock lock range in MHz (`<mhz>`, `<min>,<max>`, or TOML `[min, max]` passed to `nvidia-smi -lmc`; requires host hook)
