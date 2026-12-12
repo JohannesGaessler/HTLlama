@@ -3468,6 +3468,17 @@ def _parse_bench_build_metrics(metrics_path: str) -> dict[str, Any]:
     }
 
 
+def _pretty_cpu_name(cpu_model: str) -> str:
+    name = cpu_model.strip()
+    name = re.sub(r"\(R\)", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"^(?:AMD|Intel)\b\s*", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"\b(Xeon)\s+CPU\b", r"\1", name, flags=re.IGNORECASE)
+    name = re.sub(r"\b\d+-Core\s+Processor\b", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"\s+w/\s+Radeon\b.*$", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name or cpu_model
+
+
 def _print_bench_build_summary(commit_hash: str, results: list[dict[str, Any]]) -> None:
     if not results:
         print("No build benchmark results collected.")
@@ -3485,7 +3496,7 @@ def _print_bench_build_summary(commit_hash: str, results: list[dict[str, Any]]) 
     sorted_results = sorted(
         results,
         key=lambda r: (
-            str(r.get("cpu_model") or r["machine"]),
+            _pretty_cpu_name(str(r.get("cpu_model") or r["machine"])),
             r["machine"],
             backend_order.get(r["backend"], 9),
             r["backend_label"],
@@ -3505,7 +3516,7 @@ def _print_bench_build_summary(commit_hash: str, results: list[dict[str, Any]]) 
         else:
             ram_str = ram_gib
         rows.append([
-            str(r.get("cpu_model") or r["machine"]),
+            _pretty_cpu_name(str(r.get("cpu_model") or r["machine"])),
             str(r["cpus"]),
             ram_str,
             str(r["backend_label"]),
@@ -3516,31 +3527,116 @@ def _print_bench_build_summary(commit_hash: str, results: list[dict[str, Any]]) 
     _print_grouped_table(f"Build benchmark ({commit_hash[:12]})", headers, rows)
 
 
-def _cmd_bench_build(args: argparse.Namespace) -> int:
+def _print_compare_build_summary(
+    new_hash: str,
+    base_hash: str,
+    new_results: list[dict[str, Any]],
+    base_results: list[dict[str, Any]],
+) -> None:
+    if not new_results and not base_results:
+        print("No build benchmark results to compare.")
+        return
+
+    all_results = [*base_results, *new_results]
+    ram_freq_by_machine: dict[str, str] = {}
+    ram_channels_by_machine: dict[str, str] = {}
+    for r in all_results:
+        if r.get("ram_freq_mts"):
+            ram_freq_by_machine.setdefault(r["machine"], str(r["ram_freq_mts"]))
+        if r.get("ram_channels"):
+            ram_channels_by_machine.setdefault(r["machine"], str(r["ram_channels"]))
+
+    base_map: dict[tuple[str, str], dict[str, Any]] = {}
+    new_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in base_results:
+        base_map[(r["machine"], r["backend"])] = r
+    for r in new_results:
+        new_map[(r["machine"], r["backend"])] = r
+
+    backend_order = {"cpu": 0, "cuda": 1, "rocm": 2}
+    all_keys = list(dict.fromkeys([*new_map.keys(), *base_map.keys()]))
+    all_keys.sort(
+        key=lambda k: (
+            _pretty_cpu_name(str((new_map.get(k) or base_map.get(k) or {}).get("cpu_model") or k[0])),
+            k[0],
+            backend_order.get(k[1], 9),
+            str((new_map.get(k) or base_map.get(k) or {}).get("backend_label") or k[1]),
+        )
+    )
+
+    headers = [
+        "CPU",
+        "Cores",
+        "RAM",
+        "Backend",
+        "Base wall [s]",
+        "Compare wall [s]",
+        "Wall diff",
+        "Base CPU [s]",
+        "Compare CPU [s]",
+        "CPU diff",
+    ]
+    rows: list[list[str]] = []
+    for key in all_keys:
+        b = base_map.get(key)
+        n = new_map.get(key)
+        ref = n or b or {}
+        machine = ref["machine"]
+        freq = ref.get("ram_freq_mts") or ram_freq_by_machine.get(machine, "")
+        channels = ref.get("ram_channels") or ram_channels_by_machine.get(machine, "")
+        ram_gib = f"{ref['memory_mb'] / 1024:.0f} GiB"
+        if freq and channels:
+            ram_str = f"{ram_gib} @ {channels}x {freq} MT/s"
+        elif freq:
+            ram_str = f"{ram_gib} @ {freq} MT/s"
+        else:
+            ram_str = ram_gib
+
+        b_wall = f"{b['wall_s']:.2f}" if b is not None else "-"
+        n_wall = f"{n['wall_s']:.2f}" if n is not None else "-"
+        if b is not None and n is not None and b["wall_s"] > 0:
+            w_pct = ((n["wall_s"] - b["wall_s"]) / b["wall_s"]) * 100.0
+            w_diff = f"{w_pct:+.2f}%"
+        else:
+            w_diff = "-"
+
+        b_cpu = f"{b['cpu_s']:.2f}" if b is not None else "-"
+        n_cpu = f"{n['cpu_s']:.2f}" if n is not None else "-"
+        if b is not None and n is not None and b["cpu_s"] > 0:
+            c_pct = ((n["cpu_s"] - b["cpu_s"]) / b["cpu_s"]) * 100.0
+            c_diff = f"{c_pct:+.2f}%"
+        else:
+            c_diff = "-"
+
+        rows.append([
+            _pretty_cpu_name(str(ref.get("cpu_model") or machine)),
+            str(ref["cpus"]),
+            ram_str,
+            str(ref["backend_label"]),
+            b_wall,
+            n_wall,
+            w_diff,
+            b_cpu,
+            n_cpu,
+            c_diff,
+        ])
+
+    _print_grouped_table(
+        f"Build comparison (Base: {base_hash[:12]} vs. Compare: {new_hash[:12]})",
+        headers,
+        rows,
+    )
+
+
+def _prepare_bench_build_plan(
+    commit_hash: str,
+    repo_dir: str,
+    local_repo_basename: str,
+    machines: list[dict[str, Any]],
+    args: argparse.Namespace,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     cached_only = bool(getattr(args, "cached_only", False))
     force = bool(getattr(args, "force", False))
-    try:
-        commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
-            args.commit, args.repo_url, args.dir, args.dry_run or cached_only
-        )
-    except Exception as exc:
-        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        machines = _query_machines(pool=args.pool)
-    except Exception as exc:
-        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
-        return 1
-
-    if args.machine:
-        needles = [m.lower() for m in args.machine]
-        machines = [m for m in machines if any(n in m["machine"].lower() for n in needles)]
-
-    if not machines:
-        print("Error: no matching execute machines found in HTCondor.", file=sys.stderr)
-        return 1
-
     backend_filter = set(args.backend) if args.backend else None
     out_base = os.path.abspath(os.path.expanduser(args.output))
     cmake_args_str = (args.cmake_args or "").strip()
@@ -3588,6 +3684,7 @@ def _cmd_bench_build(args: argparse.Namespace) -> int:
                 try:
                     parsed = _parse_bench_build_metrics(metrics_path)
                     cached_results.append({
+                        "commit_hash": commit_hash,
                         "machine": machine_name,
                         "cpus": cpus,
                         "memory_mb": memory_mb,
@@ -3737,6 +3834,7 @@ END {
             submit_content = "\n".join(submit_lines) + "\n"
 
             machine_queues.setdefault(machine_name, []).append({
+                "commit_hash": commit_hash,
                 "machine": machine_name,
                 "cpus": cpus,
                 "memory_mb": memory_mb,
@@ -3757,30 +3855,19 @@ END {
                 "pool": args.pool,
             })
 
-    if not machine_queues and not cached_results:
-        if cached_only:
-            print("No cached build benchmark results found.")
-            return 0
-        print("Error: no matching build benchmark jobs to run.", file=sys.stderr)
-        return 1
+    return cached_results, machine_queues
 
-    if args.dry_run:
-        if not machine_queues:
-            print("All matching build benchmarks are already cached.")
-            return 0
-        for job in [j for q in machine_queues.values() for j in q]:
-            print(f"=== [{job['label']}] submit description ({job['submit_path']}) ===")
-            print(job["submit_content"], end="")
-            print(f"=== [{job['label']}] bench-build script ({job['script_path']}) ===")
-            print(job["script_content"], end="")
-        return 0
+
+def _execute_bench_build_jobs(
+    machine_queues: dict[str, list[dict[str, Any]]],
+) -> tuple[bool, list[dict[str, Any]]]:
+    if not machine_queues:
+        return False, []
 
     global _ACTIVE_TRACKER
-    tracker: _GpuProgressTracker | None = None
-    if machine_queues:
-        tracker = _GpuProgressTracker({(m, ""): len(q) for m, q in machine_queues.items()})
-        _ACTIVE_TRACKER = tracker
-        tracker.start()
+    tracker = _GpuProgressTracker({(m, ""): len(q) for m, q in machine_queues.items()})
+    _ACTIVE_TRACKER = tracker
+    tracker.start()
 
     def _run_machine_worker(jobs: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
         w_failed = False
@@ -3845,6 +3932,7 @@ END {
             try:
                 parsed = _parse_bench_build_metrics(job["metrics_path"])
                 w_results.append({
+                    "commit_hash": job["commit_hash"],
                     "machine": job["machine"],
                     "cpus": job["cpus"],
                     "memory_mb": job["memory_mb"],
@@ -3860,23 +3948,73 @@ END {
         return w_failed, w_results
 
     failed = False
-    collected_results: list[dict[str, Any]] = list(cached_results)
-    pool_exec = ThreadPoolExecutor(max_workers=len(machine_queues)) if machine_queues else None
+    results: list[dict[str, Any]] = []
+    pool_exec = ThreadPoolExecutor(max_workers=len(machine_queues))
     try:
-        if pool_exec is not None:
-            futures = [pool_exec.submit(_run_machine_worker, jobs) for jobs in machine_queues.values()]
-            for fut in futures:
-                w_failed, w_res = fut.result()
-                if w_failed:
-                    failed = True
-                collected_results.extend(w_res)
+        futures = [pool_exec.submit(_run_machine_worker, jobs) for jobs in machine_queues.values()]
+        for fut in futures:
+            w_failed, w_res = fut.result()
+            if w_failed:
+                failed = True
+            results.extend(w_res)
     except KeyboardInterrupt:
         _cleanup_on_interrupt()
         raise
     finally:
         _ACTIVE_TRACKER = None
-        if pool_exec is not None:
-            pool_exec.shutdown(wait=False, cancel_futures=True)
+        pool_exec.shutdown(wait=False, cancel_futures=True)
+
+    return failed, results
+
+
+def _cmd_bench_build(args: argparse.Namespace) -> int:
+    cached_only = bool(getattr(args, "cached_only", False))
+    try:
+        commit_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            args.commit, args.repo_url, args.dir, args.dry_run or cached_only
+        )
+    except Exception as exc:
+        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        machines = _query_machines(pool=args.pool)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1
+
+    if args.machine:
+        needles = [m.lower() for m in args.machine]
+        machines = [m for m in machines if any(n in m["machine"].lower() for n in needles)]
+
+    if not machines:
+        print("Error: no matching execute machines found in HTCondor.", file=sys.stderr)
+        return 1
+
+    cached_results, machine_queues = _prepare_bench_build_plan(
+        commit_hash, repo_dir, local_repo_basename, machines, args
+    )
+
+    if not machine_queues and not cached_results:
+        if cached_only:
+            print("No cached build benchmark results found.")
+            return 0
+        print("Error: no matching build benchmark jobs to run.", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        if not machine_queues:
+            print("All matching build benchmarks are already cached.")
+            return 0
+        for job in [j for q in machine_queues.values() for j in q]:
+            print(f"=== [{job['label']}] submit description ({job['submit_path']}) ===")
+            print(job["submit_content"], end="")
+            print(f"=== [{job['label']}] bench-build script ({job['script_path']}) ===")
+            print(job["script_content"], end="")
+        return 0
+
+    failed, run_results = _execute_bench_build_jobs(machine_queues)
+    collected_results = [*cached_results, *run_results]
 
     if collected_results:
         print()
@@ -3884,6 +4022,136 @@ END {
             _print_bench_build_summary,
             commit_hash,
             collected_results,
+            out_path=os.path.abspath(os.path.expanduser(args.markdown_out)) if args.markdown_out else None,
+        )
+
+    return 1 if failed else 0
+
+
+def _cmd_compare_build(args: argparse.Namespace) -> int:
+    cached_only = bool(getattr(args, "cached_only", False))
+    try:
+        new_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            args.commit, args.repo_url, args.dir, args.dry_run or cached_only
+        )
+    except Exception as exc:
+        print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.baseline is not None:
+        baseline_ref = args.baseline
+    else:
+        try:
+            baseline_ref = _resolve_merge_base_with_master(
+                new_hash, repo_dir, args.repo_url, args.dry_run or cached_only
+            )
+        except Exception as exc:
+            print(f"Error finding merge-base with master: {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        base_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+            baseline_ref, args.repo_url, args.dir, args.dry_run or cached_only
+        )
+    except Exception as exc:
+        print(f"Error preparing baseline commit {baseline_ref!r}: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Comparing build times NEW {new_hash[:12]} vs BASE {base_hash[:12]}...", file=sys.stderr)
+
+    try:
+        machines = _query_machines(pool=args.pool)
+    except Exception as exc:
+        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+        return 1
+
+    if args.machine:
+        needles = [m.lower() for m in args.machine]
+        machines = [m for m in machines if any(n in m["machine"].lower() for n in needles)]
+
+    if not machines:
+        print("Error: no matching execute machines found in HTCondor.", file=sys.stderr)
+        return 1
+
+    new_cached, new_queues = _prepare_bench_build_plan(
+        new_hash, repo_dir, local_repo_basename, machines, args
+    )
+    base_cached, base_queues = _prepare_bench_build_plan(
+        base_hash, repo_dir, local_repo_basename, machines, args
+    )
+
+    combined_queues: dict[str, list[dict[str, Any]]] = {}
+    for m in machines:
+        m_name = m["machine"]
+        q = [*base_queues.get(m_name, []), *new_queues.get(m_name, [])]
+        if q:
+            for job in q:
+                tag = "base" if job["commit_hash"] == base_hash else "new"
+                job["label"] = f"{m_name}/{job['backend']} ({tag})"
+            combined_queues[m_name] = q
+
+    if not combined_queues and not new_cached and not base_cached:
+        if cached_only:
+            print("No cached build benchmark results found.")
+            return 0
+        print("Error: no matching build benchmark jobs to run.", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        if not combined_queues:
+            print("All matching build benchmarks are already cached.")
+            return 0
+        for job in [j for q in combined_queues.values() for j in q]:
+            print(f"=== [{job['label']}] submit description ({job['submit_path']}) ===")
+            print(job["submit_content"], end="")
+            print(f"=== [{job['label']}] bench-build script ({job['script_path']}) ===")
+            print(job["script_content"], end="")
+        return 0
+
+    new_results = list(new_cached)
+    base_results = list(base_cached)
+    failed = False
+    if combined_queues:
+        with tempfile.TemporaryDirectory(prefix="htllama-compare-build-") as staging_root:
+            pending_commits = {j["commit_hash"] for q in combined_queues.values() for j in q}
+            staged_repos: dict[str, str] = {}
+            for ch in sorted(pending_commits):
+                ch_repo = os.path.join(staging_root, ch[:12], local_repo_basename)
+                os.makedirs(os.path.dirname(ch_repo), exist_ok=True)
+                subprocess.run(
+                    ["git", "clone", "--local", "--quiet", repo_dir, ch_repo],
+                    check=True,
+                )
+                subprocess.run(
+                    ["git", "-C", ch_repo, "checkout", "--force", "--quiet", ch],
+                    check=True,
+                )
+                staged_repos[ch] = ch_repo
+
+            for q in combined_queues.values():
+                for job in q:
+                    staged = staged_repos[job["commit_hash"]]
+                    job["submit_content"] = job["submit_content"].replace(
+                        f"transfer_input_files = {repo_dir}\n",
+                        f"transfer_input_files = {staged}\n",
+                        1,
+                    )
+
+            failed, run_results = _execute_bench_build_jobs(combined_queues)
+            for r in run_results:
+                if r.get("commit_hash") == base_hash:
+                    base_results.append(r)
+                else:
+                    new_results.append(r)
+
+    if new_results or base_results:
+        print()
+        _emit_markdown_summary(
+            _print_compare_build_summary,
+            new_hash,
+            base_hash,
+            new_results,
+            base_results,
             out_path=os.path.abspath(os.path.expanduser(args.markdown_out)) if args.markdown_out else None,
         )
 
@@ -4320,6 +4588,72 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_bench_options(compare_parser)
 
+    def _add_bench_build_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--machine",
+            action="append",
+            default=None,
+            help="Case-insensitive substring matched against HTCondor Machine name (repeatable).",
+        )
+        p.add_argument(
+            "--backend",
+            action="append",
+            choices=["cpu", "cuda", "rocm"],
+            default=None,
+            help="Backend build(s) to benchmark (default: cpu, cuda, and rocm).",
+        )
+        p.add_argument(
+            "--cmake-args",
+            default=None,
+            help="Additional CMake arguments.",
+        )
+        p.add_argument(
+            "--dir",
+            "--repo",
+            dest="dir",
+            default=DEFAULT_REPO_DIR,
+            help=f"Local directory for llama.cpp checkout (default: {DEFAULT_REPO_DIR}).",
+        )
+        p.add_argument(
+            "--repo-url",
+            default=DEFAULT_REPO_URL,
+            help=f"Git repository URL for llama.cpp (default: {DEFAULT_REPO_URL}).",
+        )
+        p.add_argument(
+            "-o",
+            "--output",
+            default=DEFAULT_BENCH_BUILD_DIR,
+            help=f"Base directory for build benchmark artifacts (default: {DEFAULT_BENCH_BUILD_DIR}).",
+        )
+        p.add_argument(
+            "--out",
+            dest="markdown_out",
+            default=None,
+            help="Write markdown summary table to this file.",
+        )
+        p.add_argument(
+            "--pool",
+            help="HTCondor collector host (defaults to configured pool).",
+        )
+        p.add_argument(
+            "-f",
+            "--force",
+            "--rerun",
+            dest="force",
+            action="store_true",
+            help="Re-run build benchmarks even if cached results already exist.",
+        )
+        p.add_argument(
+            "--cached-only",
+            action="store_true",
+            help="Skip HTCondor and print summary from locally cached build benchmark results.",
+        )
+        p.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Print generated submit descriptions and scripts without submitting.",
+        )
+
     bench_build_parser = subparsers.add_parser(
         "bench-build",
         help="Benchmark full non-native llama.cpp build times across entire HTCondor machines.",
@@ -4328,67 +4662,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "commit",
         help="llama.cpp commit SHA, tag, branch, or pr<N> to benchmark.",
     )
-    bench_build_parser.add_argument(
-        "--machine",
-        action="append",
+    _add_bench_build_options(bench_build_parser)
+
+    compare_build_parser = subparsers.add_parser(
+        "compare-build",
+        help="Benchmark and compare full non-native llama.cpp build times of two commits.",
+    )
+    compare_build_parser.add_argument(
+        "commit",
+        help="New llama.cpp commit SHA, tag, branch, or pr<N> to test.",
+    )
+    compare_build_parser.add_argument(
+        "baseline",
+        nargs="?",
         default=None,
-        help="Case-insensitive substring matched against HTCondor Machine name (repeatable).",
+        help="Baseline commit SHA, tag, or branch (default: merge-base of <commit> with master).",
     )
-    bench_build_parser.add_argument(
-        "--backend",
-        action="append",
-        choices=["cpu", "cuda", "rocm"],
-        default=None,
-        help="Backend build(s) to benchmark (default: cpu, cuda, and rocm).",
-    )
-    bench_build_parser.add_argument(
-        "--cmake-args",
-        default=None,
-        help="Additional CMake arguments.",
-    )
-    bench_build_parser.add_argument(
-        "--dir",
-        "--repo",
-        dest="dir",
-        default=DEFAULT_REPO_DIR,
-        help=f"Local directory for llama.cpp checkout (default: {DEFAULT_REPO_DIR}).",
-    )
-    bench_build_parser.add_argument(
-        "--repo-url",
-        default=DEFAULT_REPO_URL,
-        help=f"Git repository URL for llama.cpp (default: {DEFAULT_REPO_URL}).",
-    )
-    bench_build_parser.add_argument(
-        "-o",
-        "--output",
-        default=DEFAULT_BENCH_BUILD_DIR,
-        help=f"Base directory for build benchmark artifacts (default: {DEFAULT_BENCH_BUILD_DIR}).",
-    )
-    bench_build_parser.add_argument(
-        "--out",
-        dest="markdown_out",
-        default=None,
-        help="Write markdown summary table to this file.",
-    )
-    bench_build_parser.add_argument(
-        "--pool",
-        help="HTCondor collector host (defaults to configured pool).",
-    )
-    bench_build_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Re-run build benchmarks even if cached results already exist.",
-    )
-    bench_build_parser.add_argument(
-        "--cached-only",
-        action="store_true",
-        help="Skip HTCondor and print summary from locally cached build benchmark results.",
-    )
-    bench_build_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print generated submit descriptions and scripts without submitting.",
-    )
+    _add_bench_build_options(compare_build_parser)
 
     return parser
 
@@ -4442,6 +4732,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_build(args)
         if args.command == "bench-build":
             return _cmd_bench_build(args)
+        if args.command == "compare-build":
+            return _cmd_compare_build(args)
         if args.command == "bench":
             return _cmd_bench(args)
         if args.command == "compare":
