@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import urllib.request
 from typing import Any
@@ -617,8 +618,8 @@ def _run_build_targets(
     no_wait: bool,
     dry_run: bool,
 ) -> int:
-    """Generate, submit, and optionally wait for HTCondor build jobs."""
-    jobs: list[dict[str, str]] = []
+    """Generate, submit, and optionally wait for HTCondor build jobs as a single cluster."""
+    jobs: list[dict[str, Any]] = []
     for stack, backend, arch in build_targets:
         target_name = f"{stack}-{arch}"
         stack_dir = os.path.join(output_base, commit_hash, target_name)
@@ -641,99 +642,83 @@ def _run_build_targets(
             extra_cmake_args=cmake_args,
         )
 
-        input_files: list[str] = [repo_dir]
-
-        submit_lines: list[str] = []
-        if stack in DOCKER_STACKS:
-            submit_lines.extend([
-                "universe = docker",
-                f"docker_image = {DOCKER_STACKS[stack]}",
-            ])
-        submit_lines.extend([
-            f"executable = {script_path}",
-            "should_transfer_files = YES",
-            "when_to_transfer_output = ON_EXIT",
-        ])
-        if input_files:
-            submit_lines.append(f"transfer_input_files = {', '.join(input_files)}")
-        submit_lines.extend([
-            "transfer_output_files = out",
-            f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
-            f"output = {out_path}",
-            f"error = {err_path}",
-            f"log = {log_path}",
-            f"request_cpus = {cpus}",
-            f"request_memory = {request_memory_mb}",
-            "request_disk = 10G",
-            "queue",
-        ])
-        submit_content = "\n".join(submit_lines) + "\n"
-
         if dry_run:
+            submit_lines: list[str] = []
+            if stack in DOCKER_STACKS:
+                submit_lines.extend([
+                    "universe = docker",
+                    f"docker_image = {DOCKER_STACKS[stack]}",
+                ])
+            submit_lines.extend([
+                f"executable = {script_path}",
+                "should_transfer_files = YES",
+                "when_to_transfer_output = ON_EXIT",
+                f"transfer_input_files = {repo_dir}",
+                "transfer_output_files = out",
+                f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
+                f"output = {out_path}",
+                f"error = {err_path}",
+                f"log = {log_path}",
+                f"request_cpus = {cpus}",
+                f"request_memory = {request_memory_mb}",
+                "request_disk = 10G",
+                "queue",
+            ])
+            submit_content = "\n".join(submit_lines) + "\n"
             print(f"=== [{target_name}] submit description ({submit_path}) ===")
             print(submit_content, end="")
             print(f"=== [{target_name}] build script ({script_path}) ===")
             print(script_content, end="")
             continue
 
-        os.makedirs(stack_dir, exist_ok=True)
-        for stale in (log_path, out_path, err_path, dest_binary):
-            if os.path.exists(stale):
-                os.unlink(stale)
-
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(script_content)
-        os.chmod(script_path, 0o755)
-
-        with open(submit_path, "w", encoding="utf-8") as f:
-            f.write(submit_content)
-
-        cmd = ["condor_submit"]
-        if pool:
-            cmd.extend(["-pool", pool])
-        cmd.append(submit_path)
-
-        print(
-            f"Submitting build job for {commit_hash[:12]} on {target_name!r} "
-            f"({backend} {arch}, {cpus} CPUs, {request_memory_mb} MiB RAM)...",
-            file=sys.stderr,
-        )
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            print(
-                f"Error submitting job for {target_name!r}: {res.stderr.strip() or res.stdout.strip()}",
-                file=sys.stderr,
-            )
-            return 1
-        cluster_id = _record_submitted_cluster(res.stdout, pool)
-        if res.stdout.strip():
-            print(f"  [{target_name}] {res.stdout.strip()}", file=sys.stderr)
-
         jobs.append({
-            "stack": target_name,
-            "cluster_id": cluster_id,
-            "pool": pool,
+            "stack_name": target_name,
+            "stack": stack,
+            "backend": backend,
+            "arch": arch,
+            "cpus": cpus,
+            "memory_mb": request_memory_mb,
+            "disk": "10G",
+            "input_files": [repo_dir],
+            "job_dir": stack_dir,
             "dest_binary": dest_binary,
             "out_dir": out_dir,
-            "log_path": log_path,
+            "script_path": script_path,
+            "script_content": script_content,
             "out_path": out_path,
             "err_path": err_path,
+            "stale_paths": (log_path, dest_binary),
         })
 
     if dry_run:
         return 0
-
-    if no_wait:
-        for job in jobs:
-            print(f"[{job['stack']}] output -> {job['dest_binary']} (log: {job['log_path']})")
+    if not jobs:
         return 0
 
-    print("Waiting for HTCondor build job(s) to finish...", file=sys.stderr)
+    cluster_log = os.path.join(output_base, commit_hash, "build_cluster.log")
+    print(
+        f"Submitting {len(jobs)} build job(s) for {commit_hash[:12]} as a single HTCondor cluster "
+        f"({cpus} CPUs, {request_memory_mb} MiB RAM each)...",
+        file=sys.stderr,
+    )
+    try:
+        cluster_id = _submit_cluster(jobs, cluster_log, pool=pool)
+    except Exception as exc:
+        print(f"Error submitting build cluster: {exc}", file=sys.stderr)
+        return 1
+    print(f"  {len(jobs)} job(s) submitted to cluster {cluster_id}.", file=sys.stderr)
+
+    if no_wait:
+        for proc_id, job in enumerate(jobs):
+            print(f"[{job['stack_name']}] {cluster_id}.{proc_id} output -> {job['dest_binary']} (log: {cluster_log})")
+        return 0
+
+    print("Waiting for HTCondor build cluster to finish...", file=sys.stderr)
     failed = False
-    for job in jobs:
-        wait_rc = _run_cancellable_wait(job["log_path"])
-        _untrack_cluster(job.get("cluster_id"), job.get("pool"))
-        exit_code = _job_exit_code_from_log(job["log_path"])
+
+    def _on_done(proc_id: int, rc: int | None) -> None:
+        nonlocal failed
+        job = jobs[proc_id]
         staged_binary = os.path.join(job["out_dir"], "llama-bench")
         if os.path.isfile(staged_binary):
             os.replace(staged_binary, job["dest_binary"])
@@ -742,17 +727,19 @@ def _run_build_targets(
                 os.rmdir(job["out_dir"])
             except OSError:
                 pass
-
-        if wait_rc != 0 or (exit_code is not None and exit_code != 0) or not os.path.isfile(job["dest_binary"]):
+        if (rc is not None and rc != 0) or not os.path.isfile(job["dest_binary"]):
             failed = True
             print(
-                f"[{job['stack']}] FAILED (exit_code={exit_code}). "
+                f"[{job['stack_name']}] FAILED (exit_code={rc}). "
                 f"Check {job['err_path']} and {job['out_path']}.",
                 file=sys.stderr,
             )
         else:
-            print(f"[{job['stack']}] OK -> {job['dest_binary']}")
+            print(f"[{job['stack_name']}] OK -> {job['dest_binary']}")
 
+    _wait_cluster_events(cluster_id, cluster_log, len(jobs), pool=pool, on_done=_on_done)
+    if _CANCEL_EVENT.is_set():
+        return 130
     return 1 if failed else 0
 
 
@@ -918,6 +905,221 @@ def _cleanup_on_interrupt() -> None:
             print(f"\nInterrupted; removed {total_jobs} HTCondor job(s).", file=sys.stderr)
         else:
             print("\nInterrupted.", file=sys.stderr)
+
+
+def _get_schedd(pool: str | None = None) -> htcondor2.Schedd:
+    if pool:
+        collector = htcondor2.Collector(pool)
+        return htcondor2.Schedd(collector.locate(htcondor2.DaemonType.Schedd))
+    return htcondor2.Schedd()
+
+
+def _submit_cluster(
+    jobs: list[dict[str, Any]],
+    log_path: str,
+    pool: str | None = None,
+) -> str:
+    """Write scripts for all jobs and submit them as a single HTCondor cluster."""
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    if os.path.exists(log_path):
+        os.unlink(log_path)
+
+    gpu_names = {job.get("gpu_name") for job in jobs if job.get("gpu_name")}
+    avail_gpu_names: set[str] | None = None
+    if len(gpu_names) > 1:
+        try:
+            avail_gpu_names = {
+                g["name"]
+                for g in query_gpus(pool=pool, include_unavailable=False)
+                if g.get("state") == "Unclaimed"
+            }
+        except Exception:
+            avail_gpu_names = None
+
+    items: list[dict[str, str]] = []
+    for job in jobs:
+        job_dir = job.get("job_dir") or os.path.dirname(job["script_path"])
+        os.makedirs(job_dir, exist_ok=True)
+        for stale in (job["out_path"], job["err_path"], *job.get("stale_paths", ())):
+            if stale and os.path.exists(stale):
+                os.unlink(stale)
+
+        with open(job["script_path"], "w", encoding="utf-8") as f:
+            f.write(job["script_content"])
+        os.chmod(job["script_path"], 0o755)
+
+        stack = job.get("stack", "host")
+        want_docker = stack in DOCKER_STACKS
+        reqs = (job.get("requirements") or "").strip() or "true"
+        if want_docker and "HasDocker" not in reqs:
+            reqs = f"({reqs}) && TARGET.HasDocker" if reqs != "true" else "TARGET.HasDocker"
+
+        gpu_clocks = job.get("gpu_clocks")
+        mem_clocks = job.get("mem_clocks")
+        input_files = job.get("input_files") or []
+        if isinstance(input_files, str):
+            input_files_str = input_files
+        else:
+            input_files_str = ", ".join(input_files)
+
+        gname = job.get("gpu_name")
+        if avail_gpu_names is not None and gname:
+            init_prio = "10" if gname in avail_gpu_names else "-10"
+        else:
+            init_prio = str(job.get("priority", 0))
+
+        items.append({
+            "Exec": job["script_path"],
+            "InputFiles": input_files_str,
+            "OutRemap": f"out={_classad_escape(job['out_dir'])}",
+            "Out": job["out_path"],
+            "Err": job["err_path"],
+            "JobReqs": reqs,
+            "RequireGpus": (job.get("require_gpus") or "true"),
+            "Cpus": str(job["cpus"]),
+            "Mem": str(job["memory_mb"]),
+            "GpuReq": str(job.get("gpus", 0)),
+            "Disk": str(job.get("disk", "10G")),
+            "JobPrio": init_prio,
+            "WantDocker": "true" if want_docker else "false",
+            "DockerImageExpr": f'"{_classad_escape(DOCKER_STACKS[stack])}"' if want_docker else "undefined",
+            "HookKeywordExpr": '"HTLLAMA"' if (gpu_clocks or mem_clocks) else "undefined",
+            "HtllamaGpuClocksExpr": f'"{_classad_escape(str(gpu_clocks))}"' if gpu_clocks else "undefined",
+            "HtllamaMemClocksExpr": f'"{_classad_escape(str(mem_clocks))}"' if mem_clocks else "undefined",
+        })
+
+    sub = htcondor2.Submit(f"""universe = vanilla
+executable = $(Exec)
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT
+transfer_input_files = $(InputFiles)
+transfer_output_files = out
+transfer_output_remaps = "$(OutRemap)"
+output = $(Out)
+error = $(Err)
+log = {log_path}
+requirements = $(JobReqs)
+require_gpus = $(RequireGpus)
+request_cpus = $(Cpus)
+request_memory = $(Mem)
+request_gpus = $(GpuReq)
+request_disk = $(Disk)
+priority = $(JobPrio)
++WantDocker = $(WantDocker)
++DockerImage = $(DockerImageExpr)
++HookKeyword = $(HookKeywordExpr)
++HtllamaGpuClocks = $(HtllamaGpuClocksExpr)
++HtllamaMemClocks = $(HtllamaMemClocksExpr)
+""")
+
+    schedd = _get_schedd(pool)
+    res = schedd.submit(sub, itemdata=iter(items))
+    cluster_id = str(res.cluster())
+    with _ACTIVE_TRACK_LOCK:
+        _ACTIVE_CLUSTERS.setdefault(pool or "", set()).add(cluster_id)
+    return cluster_id
+
+
+def _wait_cluster_events(
+    cluster_id: str,
+    log_path: str,
+    num_procs: int,
+    pool: str | None = None,
+    on_execute: Any = None,
+    on_done: Any = None,
+    gpu_names_by_proc: dict[int, str] | None = None,
+) -> dict[int, int | None]:
+    """Wait for all procs in a single HTCondor cluster via JobEventLog."""
+    cid_int = int(cluster_id)
+    done_procs: dict[int, int | None] = {}
+    last_prio_by_gpu: dict[str, int] = {}
+    last_prio_sync = 0.0
+    track_dynamic_prio = bool(gpu_names_by_proc and len(set(gpu_names_by_proc.values())) > 1)
+
+    def _sync_gpu_priorities() -> None:
+        nonlocal last_prio_sync
+        if not track_dynamic_prio or gpu_names_by_proc is None:
+            return
+        now = time.monotonic()
+        if now - last_prio_sync < 5.0:
+            return
+        last_prio_sync = now
+        try:
+            avail_names = {
+                g["name"]
+                for g in query_gpus(pool=pool, include_unavailable=False)
+                if g.get("state") == "Unclaimed"
+            }
+        except Exception:
+            return
+        procs_by_prio: dict[int, list[int]] = {}
+        for proc_id, gname in gpu_names_by_proc.items():
+            if proc_id in done_procs:
+                continue
+            target_prio = 10 if gname in avail_names else -10
+            if last_prio_by_gpu.get(gname) != target_prio:
+                procs_by_prio.setdefault(target_prio, []).append(proc_id)
+        if not procs_by_prio:
+            return
+        try:
+            schedd = _get_schedd(pool)
+            for prio_val, p_ids in procs_by_prio.items():
+                proc_expr = " || ".join(f"ProcId == {p}" for p in p_ids)
+                schedd.edit(
+                    f"ClusterId == {cid_int} && JobStatus == 1 && ({proc_expr})",
+                    "JobPrio",
+                    str(prio_val),
+                )
+            for p_ids in procs_by_prio.values():
+                for p in p_ids:
+                    gn = gpu_names_by_proc[p]
+                    last_prio_by_gpu[gn] = 10 if gn in avail_names else -10
+        except Exception:
+            pass
+
+    jel = htcondor2.JobEventLog(log_path)
+    try:
+        while len(done_procs) < num_procs and not _CANCEL_EVENT.is_set():
+            _sync_gpu_priorities()
+            for ev in jel.events(stop_after=1):
+                if ev.cluster != cid_int:
+                    continue
+                proc = ev.proc
+                if proc < 0 or proc >= num_procs:
+                    continue
+                if ev.type == htcondor2.JobEventType.EXECUTE:
+                    if on_execute is not None:
+                        on_execute(proc)
+                elif ev.type == htcondor2.JobEventType.JOB_TERMINATED:
+                    if proc not in done_procs:
+                        rc = ev.get("ReturnValue")
+                        done_procs[proc] = rc
+                        if on_done is not None:
+                            on_done(proc, rc)
+                elif ev.type in (
+                    htcondor2.JobEventType.JOB_ABORTED,
+                    htcondor2.JobEventType.JOB_HELD,
+                ):
+                    if ev.type == htcondor2.JobEventType.JOB_HELD:
+                        try:
+                            _get_schedd(pool).act(
+                                htcondor2.JobAction.Remove,
+                                f"ClusterId == {cid_int} && ProcId == {proc}",
+                            )
+                        except Exception:
+                            pass
+                    if proc not in done_procs:
+                        done_procs[proc] = 1
+                        if on_done is not None:
+                            on_done(proc, 1)
+    except KeyboardInterrupt:
+        _cleanup_on_interrupt()
+        raise
+    finally:
+        jel.close()
+        if not _CANCEL_EVENT.is_set() and len(done_procs) >= num_procs:
+            _untrack_cluster(cluster_id, pool)
+    return done_procs
 
 
 class _GpuProgressTracker:
@@ -1677,148 +1879,147 @@ def _start_parallel_builds(
             build_events[(commit_hash, stack, arch)] = (threading.Event(), [1])
 
     def _coordinator() -> None:
+        pinned_refs: list[str] = []
         try:
-            for commit_hash, targets in needed_builds_by_commit.items():
-                try:
-                    _checkout_local_repo(repo_dir, commit_hash, repo_url)
-                except Exception as exc:
-                    _log(f"Error checking out {commit_hash[:12]} in {repo_dir}: {exc}")
-                    for stack, _, arch in targets:
-                        ev, rc_box = build_events[(commit_hash, stack, arch)]
-                        rc_box[0] = 1
-                        ev.set()
-                    continue
+            commits = list(needed_builds_by_commit.keys())
+            if not commits:
+                return
 
-                wait_threads: list[threading.Thread] = []
-                for (stack, backend, arch), cfg in targets.items():
+            with tempfile.TemporaryDirectory(prefix="htllama-build-stage-") as staging_root:
+                repo_by_commit: dict[str, str] = {}
+                for commit_hash in commits:
+                    if _CANCEL_EVENT.is_set():
+                        return
+                    try:
+                        _checkout_local_repo(repo_dir, commit_hash, repo_url)
+                        if len(commits) > 1:
+                            ref_name = f"refs/htllama/build-{commit_hash}"
+                            subprocess.run(
+                                ["git", "-C", repo_dir, "update-ref", ref_name, commit_hash],
+                                check=True,
+                            )
+                            pinned_refs.append(ref_name)
+                            ch_repo = os.path.join(staging_root, commit_hash[:12], local_repo_basename)
+                            os.makedirs(os.path.dirname(ch_repo), exist_ok=True)
+                            subprocess.run(
+                                ["git", "clone", "--local", "--no-hardlinks", "--no-checkout", "--quiet", repo_dir, ch_repo],
+                                check=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", ch_repo, "checkout", "--force", "--quiet", commit_hash],
+                                check=True,
+                            )
+                            repo_by_commit[commit_hash] = ch_repo
+                        else:
+                            repo_by_commit[commit_hash] = repo_dir
+                    except Exception as exc:
+                        _log(f"Error checking out {commit_hash[:12]} in {repo_dir}: {exc}")
+                        for stack, _, arch in needed_builds_by_commit[commit_hash]:
+                            ev, rc_box = build_events[(commit_hash, stack, arch)]
+                            rc_box[0] = 1
+                            ev.set()
+
+                jobs_by_pool: dict[str | None, list[dict[str, Any]]] = {}
+                for commit_hash, targets in needed_builds_by_commit.items():
+                    if commit_hash not in repo_by_commit:
+                        continue
+                    c_repo = repo_by_commit[commit_hash]
+                    for (stack, backend, arch), cfg in targets.items():
+                        target_name = f"{stack}-{arch}"
+                        output_base = cfg["output_base"]
+                        cpus = cfg["cpus"]
+                        request_memory_mb = cfg["request_memory_mb"]
+                        ccache_dir = cfg["ccache_dir"]
+                        cmake_args = cfg["cmake_args"]
+                        pool = cfg["pool"]
+
+                        stack_dir = os.path.join(output_base, commit_hash, target_name)
+                        dest_binary = os.path.join(stack_dir, "llama-bench")
+                        out_dir = os.path.join(stack_dir, "out")
+                        script_path = os.path.join(stack_dir, "build.sh")
+                        log_path = os.path.join(stack_dir, "build.log")
+                        out_path = os.path.join(stack_dir, "build.out")
+                        err_path = os.path.join(stack_dir, "build.err")
+
+                        script_content = _generate_build_script(
+                            commit=commit_hash,
+                            stack=stack,
+                            backend=backend,
+                            arch=arch,
+                            cpus=cpus,
+                            local_repo_basename=local_repo_basename,
+                            ccache_dir=ccache_dir,
+                            extra_cmake_args=cmake_args,
+                        )
+                        jobs_by_pool.setdefault(pool, []).append({
+                            "commit_hash": commit_hash,
+                            "stack": stack,
+                            "backend": backend,
+                            "arch": arch,
+                            "target_name": target_name,
+                            "output_base": output_base,
+                            "cpus": cpus,
+                            "memory_mb": request_memory_mb,
+                            "disk": "10G",
+                            "input_files": [c_repo],
+                            "job_dir": stack_dir,
+                            "dest_binary": dest_binary,
+                            "out_dir": out_dir,
+                            "script_path": script_path,
+                            "script_content": script_content,
+                            "out_path": out_path,
+                            "err_path": err_path,
+                            "stale_paths": (log_path, dest_binary),
+                        })
+
+                for pool, pool_jobs in jobs_by_pool.items():
                     if _CANCEL_EVENT.is_set():
                         break
-                    target_name = f"{stack}-{arch}"
-                    output_base = cfg["output_base"]
-                    cpus = cfg["cpus"]
-                    request_memory_mb = cfg["request_memory_mb"]
-                    ccache_dir = cfg["ccache_dir"]
-                    cmake_args = cfg["cmake_args"]
-                    pool = cfg["pool"]
-
-                    stack_dir = os.path.join(output_base, commit_hash, target_name)
-                    dest_binary = os.path.join(stack_dir, "llama-bench")
-                    out_dir = os.path.join(stack_dir, "out")
-                    script_path = os.path.join(stack_dir, "build.sh")
-                    submit_path = os.path.join(stack_dir, "build.sub")
-                    log_path = os.path.join(stack_dir, "build.log")
-                    out_path = os.path.join(stack_dir, "build.out")
-                    err_path = os.path.join(stack_dir, "build.err")
-
-                    script_content = _generate_build_script(
-                        commit=commit_hash,
-                        stack=stack,
-                        backend=backend,
-                        arch=arch,
-                        cpus=cpus,
-                        local_repo_basename=local_repo_basename,
-                        ccache_dir=ccache_dir,
-                        extra_cmake_args=cmake_args,
+                    first_job = pool_jobs[0]
+                    cluster_log = os.path.join(
+                        first_job["output_base"], first_job["commit_hash"], "build_cluster.log"
                     )
-
-                    submit_lines: list[str] = []
-                    if stack in DOCKER_STACKS:
-                        submit_lines.extend([
-                            "universe = docker",
-                            f"docker_image = {DOCKER_STACKS[stack]}",
-                        ])
-                    submit_lines.extend([
-                        f"executable = {script_path}",
-                        "should_transfer_files = YES",
-                        "when_to_transfer_output = ON_EXIT",
-                        f"transfer_input_files = {repo_dir}",
-                        "transfer_output_files = out",
-                        f'transfer_output_remaps = "out={_classad_escape(out_dir)}"',
-                        f"output = {out_path}",
-                        f"error = {err_path}",
-                        f"log = {log_path}",
-                        f"request_cpus = {cpus}",
-                        f"request_memory = {request_memory_mb}",
-                        "request_disk = 10G",
-                        "queue",
-                    ])
-                    submit_content = "\n".join(submit_lines) + "\n"
-
-                    os.makedirs(stack_dir, exist_ok=True)
-                    for stale in (log_path, out_path, err_path, dest_binary):
-                        if os.path.exists(stale):
-                            os.unlink(stale)
-
-                    with open(script_path, "w", encoding="utf-8") as f:
-                        f.write(script_content)
-                    os.chmod(script_path, 0o755)
-
-                    with open(submit_path, "w", encoding="utf-8") as f:
-                        f.write(submit_content)
-
-                    cmd = ["condor_submit"]
-                    if pool:
-                        cmd.extend(["-pool", pool])
-                    cmd.append(submit_path)
-
-                    res = subprocess.run(cmd, capture_output=True, text=True)
-                    ev, rc_box = build_events[(commit_hash, stack, arch)]
-                    if res.returncode != 0:
-                        _log(
-                            f"Error submitting build job for {target_name!r}: "
-                            f"{res.stderr.strip() or res.stdout.strip()}"
-                        )
-                        rc_box[0] = 1
-                        ev.set()
+                    try:
+                        cluster_id = _submit_cluster(pool_jobs, cluster_log, pool=pool)
+                    except Exception as exc:
+                        _log(f"Error submitting build cluster: {exc}")
+                        for j in pool_jobs:
+                            ev, rc_box = build_events[(j["commit_hash"], j["stack"], j["arch"])]
+                            rc_box[0] = 1
+                            ev.set()
                         continue
-                    cluster_id = _record_submitted_cluster(res.stdout, pool)
 
-                    def _wait_one(
-                        l_path: str = log_path,
-                        o_dir: str = out_dir,
-                        d_bin: str = dest_binary,
-                        e_path: str = err_path,
-                        out_p: str = out_path,
-                        t_name: str = target_name,
-                        c_hash: str = commit_hash,
-                        cid: str | None = cluster_id,
-                        p_host: str | None = pool,
-                        event: threading.Event = ev,
-                        box: list[int] = rc_box,
-                    ) -> None:
+                    def _on_done(proc_id: int, rc: int | None, pj: list[dict[str, Any]] = pool_jobs) -> None:
+                        j = pj[proc_id]
+                        ev, rc_box = build_events[(j["commit_hash"], j["stack"], j["arch"])]
                         try:
-                            w_rc = _run_cancellable_wait(l_path)
-                            _untrack_cluster(cid, p_host)
-                            if _CANCEL_EVENT.is_set():
-                                box[0] = 1
-                                return
-                            e_code = _job_exit_code_from_log(l_path)
-                            staged = os.path.join(o_dir, "llama-bench")
+                            staged = os.path.join(j["out_dir"], "llama-bench")
                             if os.path.isfile(staged):
-                                os.replace(staged, d_bin)
-                            if os.path.isdir(o_dir):
+                                os.replace(staged, j["dest_binary"])
+                            if os.path.isdir(j["out_dir"]):
                                 try:
-                                    os.rmdir(o_dir)
+                                    os.rmdir(j["out_dir"])
                                 except OSError:
                                     pass
-                            if w_rc != 0 or (e_code is not None and e_code != 0) or not os.path.isfile(d_bin):
-                                box[0] = 1
+                            if (rc is not None and rc != 0) or not os.path.isfile(j["dest_binary"]):
+                                rc_box[0] = 1
                                 _log(
-                                    f"[{t_name} @ {c_hash[:12]}] FAILED (exit_code={e_code}). "
-                                    f"Check {e_path} and {out_p}."
+                                    f"[{j['target_name']} @ {j['commit_hash'][:12]}] FAILED (exit_code={rc}). "
+                                    f"Check {j['err_path']} and {j['out_path']}."
                                 )
                             else:
-                                box[0] = 0
+                                rc_box[0] = 0
                         finally:
-                            event.set()
+                            ev.set()
 
-                    t = threading.Thread(target=_wait_one, daemon=True)
-                    t.start()
-                    wait_threads.append(t)
-
-                for t in wait_threads:
-                    t.join()
+                    _wait_cluster_events(cluster_id, cluster_log, len(pool_jobs), pool=pool, on_done=_on_done)
         finally:
+            for ref_name in pinned_refs:
+                subprocess.run(
+                    ["git", "-C", repo_dir, "update-ref", "-d", ref_name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             for ev, _ in build_events.values():
                 ev.set()
 
@@ -2497,46 +2698,22 @@ def _run_bench_for_commit(
             print(script_content, end="")
             continue
 
-        os.makedirs(job_dir, exist_ok=True)
-        for stale in (log_path, out_path, err_path, *(dj for _, dj in uncached_model_dests)):
-            if os.path.exists(stale):
-                os.unlink(stale)
-
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(script_content)
-        os.chmod(script_path, 0o755)
-
-        with open(submit_path, "w", encoding="utf-8") as f:
-            f.write(submit_content)
-
-        cmd = ["condor_submit"]
-        if args.pool:
-            cmd.extend(["-pool", args.pool])
-        cmd.append(submit_path)
-
-        print(
-            f"Submitting bench job for {commit_hash[:12]} on {gpu_name!r} "
-            f"(stack: {stack}, arch: {arch}, {args.gpus} GPU, {args.cpus} CPUs, {request_memory_mb} MiB RAM)...",
-            file=sys.stderr,
-        )
-        if _CANCEL_EVENT.is_set():
-            return 1, commit_hash, []
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            print(
-                f"Error submitting bench job for {run_name!r}: {res.stderr.strip() or res.stdout.strip()}",
-                file=sys.stderr,
-            )
-            return 1, commit_hash, []
-        cluster_id = _record_submitted_cluster(res.stdout, args.pool)
-        if res.stdout.strip():
-            print(f"  [{run_name}] {res.stdout.strip()}", file=sys.stderr)
-
         jobs.append({
             "run_name": run_name,
             "stack": stack,
             "arch": arch,
             "gpu_name": gpu_name,
+            "gpus": args.gpus,
+            "cpus": args.cpus,
+            "memory_mb": request_memory_mb,
+            "disk": "4G",
+            "require_gpus": f'DeviceName == "{_classad_escape(gpu_name)}"',
+            "gpu_clocks": eff_gpu_clocks,
+            "mem_clocks": eff_mem_clocks,
+            "input_files": [staged_binary],
+            "job_dir": job_dir,
+            "script_path": script_path,
+            "script_content": script_content,
             "drop_reps": args.drop_reps,
             "dest_json": dest_json,
             "model_dest_jsons": uncached_model_dests,
@@ -2544,39 +2721,43 @@ def _run_bench_for_commit(
             "log_path": log_path,
             "out_path": out_path,
             "err_path": err_path,
-            "cluster_id": cluster_id,
-            "pool": args.pool,
+            "stale_paths": (log_path, *(dj for _, dj in uncached_model_dests)),
         })
 
     if args.dry_run:
         return 0, commit_hash, []
 
+    if not jobs:
+        return 0, commit_hash, list(cached_collected)
+
+    cluster_log = os.path.join(bench_base, commit_hash, "bench_cluster.log")
+    print(
+        f"Submitting {len(jobs)} bench job(s) for {commit_hash[:12]} as a single HTCondor cluster...",
+        file=sys.stderr,
+    )
+    try:
+        cluster_id = _submit_cluster(jobs, cluster_log, pool=args.pool)
+    except Exception as exc:
+        print(f"Error submitting bench cluster: {exc}", file=sys.stderr)
+        return 1, commit_hash, []
+    print(f"  {len(jobs)} job(s) submitted to cluster {cluster_id}.", file=sys.stderr)
+
     if args.no_wait:
-        for job in jobs:
-            print(f"[{job['run_name']}] output -> {job['dest_json']} (log: {job['log_path']})")
+        for proc_id, job in enumerate(jobs):
+            print(f"[{job['run_name']}] {cluster_id}.{proc_id} output -> {job['dest_json']} (log: {cluster_log})")
         return 0, commit_hash, []
 
     failed = False
     collected: list[dict[str, Any]] = list(cached_collected)
-    if jobs:
-        print("Waiting for HTCondor benchmark job(s) to finish...", file=sys.stderr)
+    print("Waiting for HTCondor benchmark cluster to finish...", file=sys.stderr)
 
-    for job in jobs:
-        if _CANCEL_EVENT.is_set():
-            failed = True
-            break
-        try:
-            wait_rc = _run_cancellable_wait(job["log_path"])
-        finally:
-            _untrack_cluster(job.get("cluster_id"), job.get("pool"))
-        if _CANCEL_EVENT.is_set():
-            failed = True
-            break
-        exit_code = _job_exit_code_from_log(job["log_path"])
+    def _on_done(proc_id: int, rc: int | None) -> None:
+        nonlocal failed
+        job = jobs[proc_id]
         staged_json = os.path.join(job["out_dir"], "bench.json")
         staged_ok = False
         rows: list[dict[str, Any]] = []
-        if wait_rc == 0 and (exit_code is None or exit_code == 0) and os.path.isfile(staged_json):
+        if (rc is None or rc == 0) and os.path.isfile(staged_json):
             try:
                 rows = _save_split_bench_json(staged_json, job["model_dest_jsons"])
                 os.unlink(staged_json)
@@ -2584,7 +2765,7 @@ def _run_bench_for_commit(
             except Exception as exc:
                 failed = True
                 print(f"[{job['run_name']}] FAILED to parse/split {staged_json}: {exc}", file=sys.stderr)
-                continue
+                return
         if os.path.isdir(job["out_dir"]):
             try:
                 os.rmdir(job["out_dir"])
@@ -2594,11 +2775,11 @@ def _run_bench_for_commit(
         if not staged_ok:
             failed = True
             print(
-                f"[{job['run_name']}] FAILED (exit_code={exit_code}). "
+                f"[{job['run_name']}] FAILED (exit_code={rc}). "
                 f"Check {job['err_path']} and {job['out_path']}.",
                 file=sys.stderr,
             )
-            continue
+            return
 
         entry = {
             "stack": job["stack"],
@@ -2612,6 +2793,17 @@ def _run_bench_for_commit(
         if case_name is not None:
             entry["case"] = case_name
         collected.append(entry)
+
+    _wait_cluster_events(
+        cluster_id,
+        cluster_log,
+        len(jobs),
+        pool=args.pool,
+        on_done=_on_done,
+        gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(jobs)},
+    )
+    if _CANCEL_EVENT.is_set():
+        return 130, commit_hash, []
 
     if collected and run_index is None:
         summary_path = os.path.join(bench_base, commit_hash, "summary.json")
@@ -2767,7 +2959,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         return 1
 
     all_cached: list[dict[str, Any]] = []
-    gpu_queues: dict[str, list[dict[str, Any]]] = {}
+    pending_items: list[dict[str, Any]] = []
     needed_builds: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     for idx in range(1, max_runs + 1):
@@ -2783,8 +2975,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             all_cached.extend(cached)
             for k, v in builds.items():
                 needed_builds.setdefault(k, v)
-            for item in pending:
-                gpu_queues.setdefault(item["gpu_name"], []).append(item)
+            pending_items.extend(pending)
 
     global _ACTIVE_TRACKER
 
@@ -2798,53 +2989,129 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         )
 
     tracker: _GpuProgressTracker | None = None
-    if gpu_queues:
-        gpu_totals = {(items[0]["gpu_name"], items[0]["arch"]): len(items) for items in gpu_queues.values() if items}
+    if pending_items:
+        gpu_totals: dict[tuple[str, str], int] = {}
+        for it in pending_items:
+            gk = (it["gpu_name"], it["arch"])
+            gpu_totals[gk] = gpu_totals.get(gk, 0) + 1
         tracker = _GpuProgressTracker(gpu_totals)
         _ACTIVE_TRACKER = tracker
+        for it in pending_items:
+            if (it["commit_hash"], it["stack"], it["arch"]) in build_events:
+                tracker.set_status((it["gpu_name"], it["arch"]), "building")
         tracker.start()
-
-    def _run_gpu_worker(items: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
-        worker_failed = False
-        worker_collected: list[dict[str, Any]] = []
-        gpu_key = (items[0]["gpu_name"], items[0]["arch"])
-        for item in items:
-            if _CANCEL_EVENT.is_set():
-                worker_failed = True
-                break
-            f_item, entry = _submit_and_wait_single_bench(item, build_events)
-            if _CANCEL_EVENT.is_set():
-                worker_failed = True
-                break
-            if f_item:
-                worker_failed = True
-            elif entry is not None:
-                worker_collected.append(entry)
-            if tracker is not None:
-                tracker.advance(gpu_key, failed=f_item)
-        return worker_failed, worker_collected
 
     failed = False
     all_collected = list(all_cached)
-    pool_exec = ThreadPoolExecutor(max_workers=len(gpu_queues)) if gpu_queues else None
     try:
-        if pool_exec is not None:
-            futures = [pool_exec.submit(_run_gpu_worker, items) for items in gpu_queues.values()]
-            for fut in futures:
-                w_failed, w_col = fut.result()
-                if w_failed:
+        if coord_thread is not None:
+            coord_thread.join()
+        if _CANCEL_EVENT.is_set():
+            return 130
+
+        ready_jobs: list[dict[str, Any]] = []
+        for item in pending_items:
+            ev_entry = build_events.get((item["commit_hash"], item["stack"], item["arch"]))
+            if ev_entry is not None:
+                _, rc_box = ev_entry
+                if rc_box[0] != 0 or not os.path.isfile(item["binary_path"]):
+                    _log(
+                        f"[{item['label']}] Skipping benchmark because build "
+                        f"{item['stack']}-{item['arch']} ({item['commit_hash'][:12]}) failed."
+                    )
                     failed = True
-                all_collected.extend(w_col)
+                    if tracker is not None:
+                        tracker.advance((item["gpu_name"], item["arch"]), failed=True)
+                    continue
+
+            os.makedirs(item["job_dir"], exist_ok=True)
+            staged_binary = os.path.join(item["job_dir"], "llama-bench")
+            shutil.copy2(item["binary_path"], staged_binary)
+            model_dest_jsons = item.get("model_dest_jsons") or [("default", item["dest_json"])]
+            ready_jobs.append({
+                **item,
+                "memory_mb": item["request_memory_mb"],
+                "disk": "4G",
+                "require_gpus": f'DeviceName == "{_classad_escape(item["gpu_name"])}"',
+                "input_files": [staged_binary],
+                "stale_paths": (item["log_path"], *(dj for _, dj in model_dest_jsons)),
+            })
+            if tracker is not None:
+                tracker.set_status((item["gpu_name"], item["arch"]), "queued")
+
+        if ready_jobs:
+            bench_base = os.path.abspath(os.path.expanduser(args.output))
+            cluster_log = os.path.join(bench_base, commit_hash, "bench_cluster.log")
+            cluster_id = _submit_cluster(ready_jobs, cluster_log, pool=args.pool)
+            _log(f"Submitted {len(ready_jobs)} bench job(s) to cluster {cluster_id}.")
+
+            def _on_exec(proc_id: int) -> None:
+                if tracker is not None:
+                    it = ready_jobs[proc_id]
+                    tracker.set_status((it["gpu_name"], it["arch"]), "running")
+
+            def _on_done(proc_id: int, rc: int | None) -> None:
+                nonlocal failed
+                it = ready_jobs[proc_id]
+                gk = (it["gpu_name"], it["arch"])
+                staged_json = os.path.join(it["out_dir"], "bench.json")
+                model_dest_jsons = it.get("model_dest_jsons") or [("default", it["dest_json"])]
+                staged_ok = False
+                rows: list[dict[str, Any]] = []
+                if (rc is None or rc == 0) and os.path.isfile(staged_json):
+                    try:
+                        rows = _save_split_bench_json(staged_json, model_dest_jsons)
+                        os.unlink(staged_json)
+                        staged_ok = True
+                    except Exception as exc:
+                        _log(f"[{it['label']}] FAILED to parse/split {staged_json}: {exc}")
+                if os.path.isdir(it["out_dir"]):
+                    try:
+                        os.rmdir(it["out_dir"])
+                    except OSError:
+                        pass
+
+                if not staged_ok:
+                    failed = True
+                    _log(
+                        f"[{it['label']}] FAILED (exit_code={rc}). "
+                        f"Check {it['err_path']} and {it['out_path']}."
+                    )
+                    if tracker is not None:
+                        tracker.advance(gk, failed=True)
+                    return
+
+                entry: dict[str, Any] = {
+                    "stack": it["stack"],
+                    "arch": it["arch"],
+                    "gpu_name": it["gpu_name"],
+                    "run_index": it["run_index"] if it["run_index"] is not None else 1,
+                    "drop_reps": it["drop_reps"],
+                    "gpu_clocks": it.get("gpu_clocks"),
+                    "mem_clocks": it.get("mem_clocks"),
+                    "json_path": it["dest_json"],
+                    "rows": rows,
+                }
+                if it.get("case_name") is not None:
+                    entry["case"] = it["case_name"]
+                all_collected.append(entry)
+                if tracker is not None:
+                    tracker.advance(gk, failed=False)
+
+            _wait_cluster_events(
+                cluster_id,
+                cluster_log,
+                len(ready_jobs),
+                pool=args.pool,
+                on_execute=_on_exec,
+                on_done=_on_done,
+                gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_jobs)},
+            )
     except KeyboardInterrupt:
         _cleanup_on_interrupt()
         raise
     finally:
         _ACTIVE_TRACKER = None
-        if pool_exec is not None:
-            pool_exec.shutdown(wait=False, cancel_futures=True)
-
-    if coord_thread is not None and not _CANCEL_EVENT.is_set():
-        coord_thread.join()
 
     if all_collected:
         bench_base = os.path.abspath(os.path.expanduser(args.output))
@@ -3231,7 +3498,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         return 1
 
     bench_base = os.path.abspath(os.path.expanduser(args.output))
-    gpu_queues: dict[str, list[dict[str, Any]]] = {}
+    pending_pair_jobs: list[dict[str, Any]] = []
     needed_builds_by_commit: dict[str, dict[tuple[str, str, str], dict[str, Any]]] = {}
 
     for idx in range(1, max_runs + 1):
@@ -3320,10 +3587,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                     needed_builds_by_commit.setdefault(base_hash, {}).setdefault((stack, backend, arch), builds_b[(stack, backend, arch)])
 
                 pair_job = _build_compare_pair_job(b_item, n_item, bench_base)
-                gpu_queues.setdefault(gpu_name, []).append(pair_job)
+                pending_pair_jobs.append(pair_job)
 
     if args.dry_run:
-        for pair_job in [j for q in gpu_queues.values() for j in q]:
+        for pair_job in pending_pair_jobs:
             print(f"=== [{pair_job['label']}] submit description ({pair_job['submit_path']}) ===")
             print(pair_job["submit_content"], end="")
             print(f"=== [{pair_job['label']}] compare script ({pair_job['script_path']}) ===")
@@ -3343,59 +3610,163 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         )
 
     tracker: _GpuProgressTracker | None = None
-    if gpu_queues:
-        gpu_totals = {(items[0]["gpu_name"], items[0]["arch"]): len(items) for items in gpu_queues.values() if items}
+    if pending_pair_jobs:
+        gpu_totals: dict[tuple[str, str], int] = {}
+        for pj in pending_pair_jobs:
+            gk = (pj["gpu_name"], pj["arch"])
+            gpu_totals[gk] = gpu_totals.get(gk, 0) + 1
         tracker = _GpuProgressTracker(gpu_totals)
         _ACTIVE_TRACKER = tracker
+        for pj in pending_pair_jobs:
+            if (
+                (pj["base_hash"], pj["stack"], pj["arch"]) in build_events
+                or (pj["new_hash"], pj["stack"], pj["arch"]) in build_events
+            ):
+                tracker.set_status((pj["gpu_name"], pj["arch"]), "building")
         tracker.start()
 
-    def _run_compare_gpu_worker(
-        pair_jobs: list[dict[str, Any]],
-    ) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
-        w_failed = False
-        w_base: list[dict[str, Any]] = []
-        w_new: list[dict[str, Any]] = []
-        gpu_key = (pair_jobs[0]["gpu_name"], pair_jobs[0]["arch"])
-        for pj in pair_jobs:
-            if _CANCEL_EVENT.is_set():
-                w_failed = True
-                break
-            f_item, b_entry, n_entry = _submit_and_wait_compare_pair(pj, build_events)
-            if _CANCEL_EVENT.is_set():
-                w_failed = True
-                break
-            if f_item:
-                w_failed = True
-            else:
-                if b_entry is not None:
-                    w_base.append(b_entry)
-                if n_entry is not None:
-                    w_new.append(n_entry)
-            if tracker is not None:
-                tracker.advance(gpu_key, failed=f_item)
-        return w_failed, w_base, w_new
-
     failed = False
-    pool_exec = ThreadPoolExecutor(max_workers=len(gpu_queues)) if gpu_queues else None
     try:
-        if pool_exec is not None:
-            futures = [pool_exec.submit(_run_compare_gpu_worker, items) for items in gpu_queues.values()]
-            for fut in futures:
-                w_failed, w_base, w_new = fut.result()
-                if w_failed:
+        if coord_thread is not None:
+            coord_thread.join()
+        if _CANCEL_EVENT.is_set():
+            return 130
+
+        ready_pairs: list[dict[str, Any]] = []
+        for pj in pending_pair_jobs:
+            skip_pair = False
+            for ch in (pj["base_hash"], pj["new_hash"]):
+                ev_entry = build_events.get((ch, pj["stack"], pj["arch"]))
+                if ev_entry is not None:
+                    _, rc_box = ev_entry
+                    bin_path = pj["base_binary_path"] if ch == pj["base_hash"] else pj["new_binary_path"]
+                    if rc_box[0] != 0 or not os.path.isfile(bin_path):
+                        _log(
+                            f"[{pj['label']}] Skipping comparison because build "
+                            f"{pj['stack']}-{pj['arch']} ({ch[:12]}) failed."
+                        )
+                        skip_pair = True
+                        break
+            if skip_pair:
+                failed = True
+                if tracker is not None:
+                    tracker.advance((pj["gpu_name"], pj["arch"]), failed=True)
+                continue
+
+            os.makedirs(pj["job_dir"], exist_ok=True)
+            shutil.copy2(pj["base_binary_path"], pj["staged_base_bin"])
+            shutil.copy2(pj["new_binary_path"], pj["staged_new_bin"])
+            base_model_dests = pj.get("base_model_dests") or [("default", pj["base_dest_json"])]
+            new_model_dests = pj.get("new_model_dests") or [("default", pj["new_dest_json"])]
+            ready_pairs.append({
+                **pj,
+                "memory_mb": pj["request_memory_mb"],
+                "disk": "4G",
+                "require_gpus": f'DeviceName == "{_classad_escape(pj["gpu_name"])}"',
+                "input_files": [pj["staged_base_bin"], pj["staged_new_bin"]],
+                "stale_paths": (
+                    pj["log_path"],
+                    *(dj for _, dj in base_model_dests),
+                    *(dj for _, dj in new_model_dests),
+                ),
+            })
+            if tracker is not None:
+                tracker.set_status((pj["gpu_name"], pj["arch"]), "queued")
+
+        if ready_pairs:
+            cluster_log = os.path.join(bench_base, new_hash, f"compare_{base_hash[:12]}", "compare_cluster.log")
+            cluster_id = _submit_cluster(ready_pairs, cluster_log, pool=args.pool)
+            _log(f"Submitted {len(ready_pairs)} compare job(s) to cluster {cluster_id}.")
+
+            def _on_exec(proc_id: int) -> None:
+                if tracker is not None:
+                    pj = ready_pairs[proc_id]
+                    tracker.set_status((pj["gpu_name"], pj["arch"]), "running")
+
+            def _on_done(proc_id: int, rc: int | None) -> None:
+                nonlocal failed
+                pj = ready_pairs[proc_id]
+                gk = (pj["gpu_name"], pj["arch"])
+                base_model_dests = pj.get("base_model_dests") or [("default", pj["base_dest_json"])]
+                new_model_dests = pj.get("new_model_dests") or [("default", pj["new_dest_json"])]
+                staged_base = os.path.join(pj["out_dir"], "base.json")
+                staged_new = os.path.join(pj["out_dir"], "new.json")
+                split_ok = False
+                base_rows: list[dict[str, Any]] = []
+                new_rows: list[dict[str, Any]] = []
+                if (
+                    (rc is None or rc == 0)
+                    and os.path.isfile(staged_base)
+                    and os.path.isfile(staged_new)
+                ):
+                    try:
+                        base_rows = _save_split_bench_json(staged_base, base_model_dests)
+                        new_rows = _save_split_bench_json(staged_new, new_model_dests)
+                        os.unlink(staged_base)
+                        os.unlink(staged_new)
+                        split_ok = True
+                    except Exception as exc:
+                        _log(f"[{pj['label']}] FAILED to parse/split output JSON: {exc}")
+                if os.path.isdir(pj["out_dir"]):
+                    try:
+                        os.rmdir(pj["out_dir"])
+                    except OSError:
+                        pass
+
+                if not split_ok:
                     failed = True
-                base_collected.extend(w_base)
-                new_collected.extend(w_new)
+                    _log(
+                        f"[{pj['label']}] FAILED (exit_code={rc}). "
+                        f"Check {pj['err_path']} and {pj['out_path']}."
+                    )
+                    if tracker is not None:
+                        tracker.advance(gk, failed=True)
+                    return
+
+                b_entry: dict[str, Any] = {
+                    "stack": pj["stack"],
+                    "arch": pj["arch"],
+                    "gpu_name": pj["gpu_name"],
+                    "run_index": pj["run_index"] if pj["run_index"] is not None else 1,
+                    "drop_reps": pj["drop_reps"],
+                    "gpu_clocks": pj.get("gpu_clocks"),
+                    "mem_clocks": pj.get("mem_clocks"),
+                    "json_path": pj["base_dest_json"],
+                    "rows": base_rows,
+                }
+                n_entry: dict[str, Any] = {
+                    "stack": pj["stack"],
+                    "arch": pj["arch"],
+                    "gpu_name": pj["gpu_name"],
+                    "run_index": pj["run_index"] if pj["run_index"] is not None else 1,
+                    "drop_reps": pj["drop_reps"],
+                    "gpu_clocks": pj.get("gpu_clocks"),
+                    "mem_clocks": pj.get("mem_clocks"),
+                    "json_path": pj["new_dest_json"],
+                    "rows": new_rows,
+                }
+                if pj.get("case_name") is not None:
+                    b_entry["case"] = pj["case_name"]
+                    n_entry["case"] = pj["case_name"]
+                base_collected.append(b_entry)
+                new_collected.append(n_entry)
+                if tracker is not None:
+                    tracker.advance(gk, failed=False)
+
+            _wait_cluster_events(
+                cluster_id,
+                cluster_log,
+                len(ready_pairs),
+                pool=args.pool,
+                on_execute=_on_exec,
+                on_done=_on_done,
+                gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_pairs)},
+            )
     except KeyboardInterrupt:
         _cleanup_on_interrupt()
         raise
     finally:
         _ACTIVE_TRACKER = None
-        if pool_exec is not None:
-            pool_exec.shutdown(wait=False, cancel_futures=True)
-
-    if coord_thread is not None and not _CANCEL_EVENT.is_set():
-        coord_thread.join()
 
     if new_collected or base_collected:
         print()
@@ -3853,6 +4224,10 @@ END {
                 "script_content": script_content,
                 "submit_content": submit_content,
                 "pool": args.pool,
+                "requirements": f'Machine == "{_classad_escape(machine_name)}"',
+                "disk": "15G",
+                "input_files": [repo_dir],
+                "stale_paths": (log_path, metrics_path),
             })
 
     return cached_results, machine_queues
@@ -3861,7 +4236,8 @@ END {
 def _execute_bench_build_jobs(
     machine_queues: dict[str, list[dict[str, Any]]],
 ) -> tuple[bool, list[dict[str, Any]]]:
-    if not machine_queues:
+    all_jobs = [j for q in machine_queues.values() for j in q]
+    if not all_jobs:
         return False, []
 
     global _ACTIVE_TRACKER
@@ -3869,45 +4245,25 @@ def _execute_bench_build_jobs(
     _ACTIVE_TRACKER = tracker
     tracker.start()
 
-    def _run_machine_worker(jobs: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
-        w_failed = False
-        w_results: list[dict[str, Any]] = []
-        m_key = (jobs[0]["machine"], "")
-        tracker.set_status(m_key, "running")
-        for job in jobs:
-            if _CANCEL_EVENT.is_set():
-                w_failed = True
-                break
-            os.makedirs(job["job_dir"], exist_ok=True)
-            for stale in (job["log_path"], job["out_path"], job["err_path"], job["metrics_path"]):
-                if os.path.exists(stale):
-                    os.unlink(stale)
-            with open(job["script_path"], "w", encoding="utf-8") as f:
-                f.write(job["script_content"])
-            os.chmod(job["script_path"], 0o755)
-            with open(job["submit_path"], "w", encoding="utf-8") as f:
-                f.write(job["submit_content"])
+    failed = False
+    results: list[dict[str, Any]] = []
+    pool = all_jobs[0]["pool"]
+    cluster_log = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(all_jobs[0]["job_dir"]))),
+        "bench_build_cluster.log",
+    )
+    try:
+        cluster_id = _submit_cluster(all_jobs, cluster_log, pool=pool)
+        _log(f"Submitted {len(all_jobs)} bench-build job(s) to cluster {cluster_id}.")
 
-            cmd = ["condor_submit"]
-            if job["pool"]:
-                cmd.extend(["-pool", job["pool"]])
-            cmd.append(job["submit_path"])
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                _log(f"[{job['label']}] Error submitting job: {res.stderr.strip() or res.stdout.strip()}")
-                w_failed = True
-                tracker.advance(m_key, failed=True)
-                continue
-            cluster_id = _record_submitted_cluster(res.stdout, job["pool"])
+        def _on_exec(proc_id: int) -> None:
+            job = all_jobs[proc_id]
+            tracker.set_status((job["machine"], ""), "running")
 
-            try:
-                w_rc = _run_cancellable_wait(job["log_path"])
-            finally:
-                _untrack_cluster(cluster_id, job["pool"])
-            if _CANCEL_EVENT.is_set():
-                w_failed = True
-                break
-            e_code = _job_exit_code_from_log(job["log_path"])
+        def _on_done(proc_id: int, rc: int | None) -> None:
+            nonlocal failed
+            job = all_jobs[proc_id]
+            m_key = (job["machine"], "")
             staged = os.path.join(job["out_dir"], "metrics.txt")
             if os.path.isfile(staged):
                 os.replace(staged, job["metrics_path"])
@@ -3920,18 +4276,18 @@ def _execute_bench_build_jobs(
                 except OSError:
                     pass
 
-            if w_rc != 0 or (e_code is not None and e_code != 0) or not os.path.isfile(job["metrics_path"]):
+            if (rc is not None and rc != 0) or not os.path.isfile(job["metrics_path"]):
                 _log(
-                    f"[{job['label']}] FAILED (exit_code={e_code}). "
+                    f"[{job['label']}] FAILED (exit_code={rc}). "
                     f"Check {job['err_path']} and {job['out_path']}."
                 )
-                w_failed = True
+                failed = True
                 tracker.advance(m_key, failed=True)
-                continue
+                return
 
             try:
                 parsed = _parse_bench_build_metrics(job["metrics_path"])
-                w_results.append({
+                results.append({
                     "commit_hash": job["commit_hash"],
                     "machine": job["machine"],
                     "cpus": job["cpus"],
@@ -3943,26 +4299,22 @@ def _execute_bench_build_jobs(
                 tracker.advance(m_key, failed=False)
             except Exception as exc:
                 _log(f"[{job['label']}] FAILED to parse {job['metrics_path']}: {exc}")
-                w_failed = True
-                tracker.advance(m_key, failed=True)
-        return w_failed, w_results
-
-    failed = False
-    results: list[dict[str, Any]] = []
-    pool_exec = ThreadPoolExecutor(max_workers=len(machine_queues))
-    try:
-        futures = [pool_exec.submit(_run_machine_worker, jobs) for jobs in machine_queues.values()]
-        for fut in futures:
-            w_failed, w_res = fut.result()
-            if w_failed:
                 failed = True
-            results.extend(w_res)
+                tracker.advance(m_key, failed=True)
+
+        _wait_cluster_events(
+            cluster_id,
+            cluster_log,
+            len(all_jobs),
+            pool=pool,
+            on_execute=_on_exec,
+            on_done=_on_done,
+        )
     except KeyboardInterrupt:
         _cleanup_on_interrupt()
         raise
     finally:
         _ACTIVE_TRACKER = None
-        pool_exec.shutdown(wait=False, cancel_futures=True)
 
     return failed, results
 
@@ -4143,6 +4495,7 @@ def _cmd_compare_build(args: argparse.Namespace) -> int:
                 for q in combined_queues.values():
                     for job in q:
                         staged = staged_repos[job["commit_hash"]]
+                        job["input_files"] = [staged]
                         job["submit_content"] = job["submit_content"].replace(
                             f"transfer_input_files = {repo_dir}\n",
                             f"transfer_input_files = {staged}\n",
