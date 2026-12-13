@@ -1,0 +1,89 @@
+model = [
+	"/local/shared/llama_3.2-1b-f32.gguf",
+	"/local/shared/llama_3.2-1b-f16.gguf",
+	"/local/shared/llama_3.2-1b-bf16.gguf",
+	"/local/shared/llama_3-8b-q4_0.gguf",
+	"/local/shared/llama_3-8b-q4_1.gguf",
+	"/local/shared/llama_3-8b-q5_0.gguf",
+	"/local/shared/llama_3-8b-q5_1.gguf",
+	"/local/shared/llama_3-8b-q8_0.gguf",
+	"/local/shared/llama_3-8b-q2_k_s.gguf",
+	"/local/shared/llama_3-8b-q3_k_s.gguf",
+	"/local/shared/llama_3-8b-q4_k_s.gguf",
+	"/local/shared/llama_3-8b-q5_k_s.gguf",
+	"/local/shared/llama_3-8b-q6_k.gguf",
+	"/local/shared/llama_3-8b-iq2_xxs.gguf",
+	"/local/shared/llama_3-8b-iq2_xs.gguf",
+	"/local/shared/llama_3-8b-iq2_s.gguf",
+	"/local/shared/llama_3-8b-iq3_xxs.gguf",
+	"/local/shared/llama_3-8b-iq3_xs.gguf",
+	"/local/shared/llama_3-8b-iq3_s.gguf",
+	"/local/shared/llama_3-8b-iq4_xs.gguf"
+]
+depth = 0
+ubatch = "1-512*2"
+sleep = 30
+runs = 4
+drop-reps = 1
+
+[benchmarks.rtx_3090]
+gpu = ["rtx 3090"]
+bench-args = "-p 512 -n 0 -r 2"
+gpu-clocks = "1200,1200"
+drop-reps = 1
+
+[benchmarks.rtx_4090]
+gpu = ["rtx 4090"]
+bench-args = "-p 512 -n 0 -r 5"
+gpu-clocks = "2310,2310"
+drop-reps = 3
+
+[benchmarks.rtx_5090]
+gpu = ["rtx 5090"]
+bench-args = "-p 512 -n 0 -r 5"
+gpu-clocks = "2602,2602"
+drop-reps = 3
+
+[benchmarks.mi50]
+model = [
+#	"/local/shared/llama_3.2-1b-f32.gguf",
+#	"/local/shared/llama_3.2-1b-f16.gguf",
+#	"/local/shared/llama_3.2-1b-bf16.gguf",
+	"/local/shared/llama_3-8b-q4_0.gguf",
+	"/local/shared/llama_3-8b-q4_1.gguf",
+	"/local/shared/llama_3-8b-q5_0.gguf",
+	"/local/shared/llama_3-8b-q5_1.gguf",
+	"/local/shared/llama_3-8b-q8_0.gguf",
+	"/local/shared/llama_3-8b-q2_k_s.gguf",
+	"/local/shared/llama_3-8b-q3_k_s.gguf",
+	"/local/shared/llama_3-8b-q4_k_s.gguf",
+	"/local/shared/llama_3-8b-q5_k_s.gguf",
+	"/local/shared/llama_3-8b-q6_k.gguf",
+	"/local/shared/llama_3-8b-iq2_xxs.gguf",
+	"/local/shared/llama_3-8b-iq2_xs.gguf",
+	"/local/shared/llama_3-8b-iq2_s.gguf",
+	"/local/shared/llama_3-8b-iq3_xxs.gguf",
+	"/local/shared/llama_3-8b-iq3_xs.gguf",
+	"/local/shared/llama_3-8b-iq3_s.gguf",
+	"/local/shared/llama_3-8b-iq4_xs.gguf"
+]
+gpu = ["mi50"]
+bench-args = "-p 512 -n 0 -r 1"
+drop-reps = 0
+
+[benchmarks.mi100]
+gpu = ["mi100"]
+bench-args = "-p 512 -n 0 -r 1"
+runs = 6
+drop-reps = 0
+
+[benchmarks.strix_halo]
+gpu = ["8060s graphics"]
+bench-args = "-p 512 -n 0 -r 1"
+cpus = 32
+drop-reps = 0
+
+[benchmarks.misc]
+exclude-gpu = ["A16", "rtx 3090", "rtx 4090", "rtx 5090", "mi100", "mi50", "8060s graphics"]
+bench-args = "-p 512 -n 0 -r 1"
+drop-reps = 0

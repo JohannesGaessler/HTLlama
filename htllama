@@ -4038,111 +4038,130 @@ def _cmd_compare_build(args: argparse.Namespace) -> int:
         print(f"Error preparing commit {args.commit!r}: {exc}", file=sys.stderr)
         return 1
 
-    if args.baseline is not None:
-        baseline_ref = args.baseline
-    else:
+    pinned_refs: list[str] = []
+    if not (args.dry_run or cached_only):
+        ref_name = f"refs/htllama/{new_hash}"
+        subprocess.run(["git", "-C", repo_dir, "update-ref", ref_name, new_hash], check=True)
+        pinned_refs.append(ref_name)
+
+    try:
+        if args.baseline is not None:
+            baseline_ref = args.baseline
+        else:
+            try:
+                baseline_ref = _resolve_merge_base_with_master(
+                    new_hash, repo_dir, args.repo_url, args.dry_run or cached_only
+                )
+            except Exception as exc:
+                print(f"Error finding merge-base with master: {exc}", file=sys.stderr)
+                return 1
+
         try:
-            baseline_ref = _resolve_merge_base_with_master(
-                new_hash, repo_dir, args.repo_url, args.dry_run or cached_only
+            base_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
+                baseline_ref, args.repo_url, args.dir, args.dry_run or cached_only
             )
         except Exception as exc:
-            print(f"Error finding merge-base with master: {exc}", file=sys.stderr)
+            print(f"Error preparing baseline commit {baseline_ref!r}: {exc}", file=sys.stderr)
             return 1
 
-    try:
-        base_hash, repo_dir, local_repo_basename = _resolve_commit_and_prepare_repo(
-            baseline_ref, args.repo_url, args.dir, args.dry_run or cached_only
+        if not (args.dry_run or cached_only):
+            ref_name = f"refs/htllama/{base_hash}"
+            subprocess.run(["git", "-C", repo_dir, "update-ref", ref_name, base_hash], check=True)
+            pinned_refs.append(ref_name)
+
+        print(f"Comparing build times NEW {new_hash[:12]} vs BASE {base_hash[:12]}...", file=sys.stderr)
+
+        try:
+            machines = _query_machines(pool=args.pool)
+        except Exception as exc:
+            print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
+            return 1
+
+        if args.machine:
+            needles = [m.lower() for m in args.machine]
+            machines = [m for m in machines if any(n in m["machine"].lower() for n in needles)]
+
+        if not machines:
+            print("Error: no matching execute machines found in HTCondor.", file=sys.stderr)
+            return 1
+
+        new_cached, new_queues = _prepare_bench_build_plan(
+            new_hash, repo_dir, local_repo_basename, machines, args
         )
-    except Exception as exc:
-        print(f"Error preparing baseline commit {baseline_ref!r}: {exc}", file=sys.stderr)
-        return 1
+        base_cached, base_queues = _prepare_bench_build_plan(
+            base_hash, repo_dir, local_repo_basename, machines, args
+        )
 
-    print(f"Comparing build times NEW {new_hash[:12]} vs BASE {base_hash[:12]}...", file=sys.stderr)
-
-    try:
-        machines = _query_machines(pool=args.pool)
-    except Exception as exc:
-        print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
-        return 1
-
-    if args.machine:
-        needles = [m.lower() for m in args.machine]
-        machines = [m for m in machines if any(n in m["machine"].lower() for n in needles)]
-
-    if not machines:
-        print("Error: no matching execute machines found in HTCondor.", file=sys.stderr)
-        return 1
-
-    new_cached, new_queues = _prepare_bench_build_plan(
-        new_hash, repo_dir, local_repo_basename, machines, args
-    )
-    base_cached, base_queues = _prepare_bench_build_plan(
-        base_hash, repo_dir, local_repo_basename, machines, args
-    )
-
-    combined_queues: dict[str, list[dict[str, Any]]] = {}
-    for m in machines:
-        m_name = m["machine"]
-        q = [*base_queues.get(m_name, []), *new_queues.get(m_name, [])]
-        if q:
-            for job in q:
-                tag = "base" if job["commit_hash"] == base_hash else "new"
-                job["label"] = f"{m_name}/{job['backend']} ({tag})"
-            combined_queues[m_name] = q
-
-    if not combined_queues and not new_cached and not base_cached:
-        if cached_only:
-            print("No cached build benchmark results found.")
-            return 0
-        print("Error: no matching build benchmark jobs to run.", file=sys.stderr)
-        return 1
-
-    if args.dry_run:
-        if not combined_queues:
-            print("All matching build benchmarks are already cached.")
-            return 0
-        for job in [j for q in combined_queues.values() for j in q]:
-            print(f"=== [{job['label']}] submit description ({job['submit_path']}) ===")
-            print(job["submit_content"], end="")
-            print(f"=== [{job['label']}] bench-build script ({job['script_path']}) ===")
-            print(job["script_content"], end="")
-        return 0
-
-    new_results = list(new_cached)
-    base_results = list(base_cached)
-    failed = False
-    if combined_queues:
-        with tempfile.TemporaryDirectory(prefix="htllama-compare-build-") as staging_root:
-            pending_commits = {j["commit_hash"] for q in combined_queues.values() for j in q}
-            staged_repos: dict[str, str] = {}
-            for ch in sorted(pending_commits):
-                ch_repo = os.path.join(staging_root, ch[:12], local_repo_basename)
-                os.makedirs(os.path.dirname(ch_repo), exist_ok=True)
-                subprocess.run(
-                    ["git", "clone", "--local", "--quiet", repo_dir, ch_repo],
-                    check=True,
-                )
-                subprocess.run(
-                    ["git", "-C", ch_repo, "checkout", "--force", "--quiet", ch],
-                    check=True,
-                )
-                staged_repos[ch] = ch_repo
-
-            for q in combined_queues.values():
+        combined_queues: dict[str, list[dict[str, Any]]] = {}
+        for m in machines:
+            m_name = m["machine"]
+            q = [*base_queues.get(m_name, []), *new_queues.get(m_name, [])]
+            if q:
                 for job in q:
-                    staged = staged_repos[job["commit_hash"]]
-                    job["submit_content"] = job["submit_content"].replace(
-                        f"transfer_input_files = {repo_dir}\n",
-                        f"transfer_input_files = {staged}\n",
-                        1,
-                    )
+                    tag = "base" if job["commit_hash"] == base_hash else "new"
+                    job["label"] = f"{m_name}/{job['backend']} ({tag})"
+                combined_queues[m_name] = q
 
-            failed, run_results = _execute_bench_build_jobs(combined_queues)
-            for r in run_results:
-                if r.get("commit_hash") == base_hash:
-                    base_results.append(r)
-                else:
-                    new_results.append(r)
+        if not combined_queues and not new_cached and not base_cached:
+            if cached_only:
+                print("No cached build benchmark results found.")
+                return 0
+            print("Error: no matching build benchmark jobs to run.", file=sys.stderr)
+            return 1
+
+        if args.dry_run:
+            if not combined_queues:
+                print("All matching build benchmarks are already cached.")
+                return 0
+            for job in [j for q in combined_queues.values() for j in q]:
+                print(f"=== [{job['label']}] submit description ({job['submit_path']}) ===")
+                print(job["submit_content"], end="")
+                print(f"=== [{job['label']}] bench-build script ({job['script_path']}) ===")
+                print(job["script_content"], end="")
+            return 0
+
+        new_results = list(new_cached)
+        base_results = list(base_cached)
+        failed = False
+        if combined_queues:
+            with tempfile.TemporaryDirectory(prefix="htllama-compare-build-") as staging_root:
+                pending_commits = {j["commit_hash"] for q in combined_queues.values() for j in q}
+                staged_repos: dict[str, str] = {}
+                for ch in sorted(pending_commits):
+                    ch_repo = os.path.join(staging_root, ch[:12], local_repo_basename)
+                    os.makedirs(os.path.dirname(ch_repo), exist_ok=True)
+                    subprocess.run(
+                        ["git", "clone", "--local", "--no-hardlinks", "--no-checkout", "--quiet", repo_dir, ch_repo],
+                        check=True,
+                    )
+                    subprocess.run(
+                        ["git", "-C", ch_repo, "checkout", "--force", "--quiet", ch],
+                        check=True,
+                    )
+                    staged_repos[ch] = ch_repo
+
+                for q in combined_queues.values():
+                    for job in q:
+                        staged = staged_repos[job["commit_hash"]]
+                        job["submit_content"] = job["submit_content"].replace(
+                            f"transfer_input_files = {repo_dir}\n",
+                            f"transfer_input_files = {staged}\n",
+                            1,
+                        )
+
+                failed, run_results = _execute_bench_build_jobs(combined_queues)
+                for r in run_results:
+                    if r.get("commit_hash") == base_hash:
+                        base_results.append(r)
+                    else:
+                        new_results.append(r)
+    finally:
+        for ref_name in pinned_refs:
+            subprocess.run(
+                ["git", "-C", repo_dir, "update-ref", "-d", ref_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
     if new_results or base_results:
         print()
