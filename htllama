@@ -89,8 +89,11 @@ def _extract_gpus_from_ad(ad: Any, include_unavailable: bool = False) -> list[di
     gpus: list[dict[str, Any]] = []
     machine = ad.get("Machine", "unknown")
     slot = ad.get("Name", "unknown")
-    state = ad.get("State", "unknown")
-    activity = ad.get("Activity", "unknown")
+    state = str(ad.get("State", "unknown"))
+    activity = str(ad.get("Activity", "unknown"))
+    offline = bool(ad.get("Offline"))
+    raw_user = ad.get("RemoteUser") or ad.get("RemoteOwner") or ""
+    user = str(raw_user).split("@", 1)[0] if raw_user else ""
 
     avail_refs = ad.get("AvailableGPUs")
     if avail_refs is not None and not include_unavailable:
@@ -98,7 +101,7 @@ def _extract_gpus_from_ad(ad: Any, include_unavailable: bool = False) -> list[di
             gpu_ad = _eval_gpu_ref(ad, ref)
             if gpu_ad is None:
                 continue
-            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=True))
+            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=True, offline=offline, user=user))
         return gpus
 
     # Fallback or --all: inspect GPUs_<id> nested ClassAds
@@ -119,7 +122,7 @@ def _extract_gpus_from_ad(ad: Any, include_unavailable: bool = False) -> list[di
         gpu_id = str(gpu_ad.get("Id", key.removeprefix("GPUs_")))
         is_avail = gpu_id in avail_ids if avail_refs is not None else (ad.get("GPUs", 0) > 0)
         if include_unavailable or is_avail:
-            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=is_avail))
+            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=is_avail, offline=offline, user=user))
 
     return gpus
 
@@ -131,6 +134,8 @@ def _format_gpu_record(
     activity: str,
     gpu_ad: dict[str, Any],
     available: bool,
+    offline: bool = False,
+    user: str = "",
 ) -> dict[str, Any]:
     backend = (
         "ROCm"
@@ -142,6 +147,8 @@ def _format_gpu_record(
         "slot": slot,
         "state": state,
         "activity": activity,
+        "offline": offline,
+        "user": user,
         "available": available,
         "id": gpu_ad.get("Id", ""),
         "name": gpu_ad.get("DeviceName", "Unknown"),
@@ -177,30 +184,57 @@ def _print_table(gpus: list[dict[str, Any]]) -> None:
         print("No available GPUs found in HTCondor.")
         return
 
-    headers = ["MACHINE", "SLOT", "ID", "DEVICE", "VRAM", "BACKEND", "STATE"]
-    rows: list[list[str]] = []
+    headers = ["Device", "Arch", "VRAM", "Machine", "Stack", "State"]
+
+    def _vendor_rank(g: dict[str, Any]) -> int:
+        backend = str(g.get("backend", ""))
+        name_l = str(g.get("name", "")).lower()
+        if backend == "CUDA" or "nvidia" in name_l or "tesla" in name_l:
+            return 0
+        if backend == "ROCm" or "amd" in name_l or "radeon" in name_l or "instinct" in name_l:
+            return 1
+        return 2
+
+    enriched = []
     for g in gpus:
         mem_mb = g["memory_mb"]
         vram = f"{mem_mb / 1024:.1f} GiB" if isinstance(mem_mb, (int, float)) else "-"
-        cap = g["capability"]
-        backend = f"{g['backend']} ({cap:g})" if isinstance(cap, (int, float)) else g["backend"]
-        state = f"{g['state']}/{g['activity']}"
-        rows.append([
-            str(g["machine"]),
-            str(g["slot"]),
-            str(g["id"]),
+        arch = _gpu_arch_for_record(g)
+        stack = _default_stack_for_target(g["backend"], arch) if arch else "-"
+        if g.get("offline"):
+            state = "Sleep"
+        elif g["state"] == "Claimed" or g["activity"] == "Busy":
+            user = g.get("user") or ""
+            state = f"Busy ({user})" if user else "Busy"
+        elif g["state"] == "Unclaimed":
+            state = "Idle"
+        else:
+            state = f"{g['state']}/{g['activity']}"
+        row = [
             str(g["name"]),
+            arch or "-",
             vram,
-            backend,
+            str(g["machine"]),
+            stack,
             state,
-        ])
+        ]
+        sort_key = (_vendor_rank(g), str(g["name"]), arch or "", str(g["machine"]))
+        enriched.append((sort_key, _vendor_rank(g), row))
+
+    enriched.sort(key=lambda item: item[0])
+    rows = [item[2] for item in enriched]
 
     widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
     fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    sep = fmt.format(*("-" * w for w in widths))
     print(fmt.format(*headers))
-    print(fmt.format(*("-" * w for w in widths)))
-    for row in rows:
+    print(sep)
+    prev_vendor: int | None = None
+    for _, vendor, row in enriched:
+        if prev_vendor is not None and vendor != prev_vendor:
+            print(sep)
         print(fmt.format(*row))
+        prev_vendor = vendor
 
 
 def _parse_memory_mb(spec: str) -> int:
@@ -609,7 +643,17 @@ def _resolve_commit_and_prepare_repo(
         try:
             commit_hash = _resolve_remote_commit_hash(commit, repo_url)
         except Exception:
-            commit_hash = _sanitize_ref(commit)
+            commit_hash = ""
+            if os.path.isdir(repo_dir):
+                res = subprocess.run(
+                    ["git", "-C", repo_dir, "rev-parse", "--verify", f"{commit}^{{commit}}"],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    commit_hash = res.stdout.strip().lower()
+            if not commit_hash:
+                commit_hash = _sanitize_ref(commit)
     return commit_hash, repo_dir, local_repo_basename
 
 
