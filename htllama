@@ -84,7 +84,7 @@ def _eval_gpu_ref(ad: Any, ref: Any) -> dict[str, Any] | None:
     return None
 
 
-def _extract_gpus_from_ad(ad: Any, include_unavailable: bool = False) -> list[dict[str, Any]]:
+def _extract_gpus_from_ad(ad: Any) -> list[dict[str, Any]]:
     """Extract GPU entries from a Startd ClassAd."""
     gpus: list[dict[str, Any]] = []
     machine = ad.get("Machine", "unknown")
@@ -96,33 +96,22 @@ def _extract_gpus_from_ad(ad: Any, include_unavailable: bool = False) -> list[di
     user = str(raw_user).split("@", 1)[0] if raw_user else ""
 
     avail_refs = ad.get("AvailableGPUs")
-    if avail_refs is not None and not include_unavailable:
-        for ref in avail_refs:
-            gpu_ad = _eval_gpu_ref(ad, ref)
-            if gpu_ad is None:
-                continue
-            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=True, offline=offline, user=user))
-        return gpus
-
-    # Fallback or --all: inspect GPUs_<id> nested ClassAds
-    avail_ids: set[str] = set()
     if avail_refs is not None:
         for ref in avail_refs:
             gpu_ad = _eval_gpu_ref(ad, ref)
-            if gpu_ad and "Id" in gpu_ad:
-                avail_ids.add(str(gpu_ad["Id"]))
+            if gpu_ad is not None:
+                gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, offline=offline, user=user))
+        return gpus
+
+    if ad.get("GPUs", 0) <= 0:
+        return gpus
 
     for key in sorted(ad.keys()):
         if not key.startswith("GPUs_"):
             continue
         val = ad[key]
-        if not hasattr(val, "items"):
-            continue
-        gpu_ad = dict(val)
-        gpu_id = str(gpu_ad.get("Id", key.removeprefix("GPUs_")))
-        is_avail = gpu_id in avail_ids if avail_refs is not None else (ad.get("GPUs", 0) > 0)
-        if include_unavailable or is_avail:
-            gpus.append(_format_gpu_record(machine, slot, state, activity, gpu_ad, available=is_avail, offline=offline, user=user))
+        if hasattr(val, "items"):
+            gpus.append(_format_gpu_record(machine, slot, state, activity, dict(val), offline=offline, user=user))
 
     return gpus
 
@@ -133,7 +122,6 @@ def _format_gpu_record(
     state: str,
     activity: str,
     gpu_ad: dict[str, Any],
-    available: bool,
     offline: bool = False,
     user: str = "",
 ) -> dict[str, Any]:
@@ -149,7 +137,6 @@ def _format_gpu_record(
         "activity": activity,
         "offline": offline,
         "user": user,
-        "available": available,
         "id": gpu_ad.get("Id", ""),
         "name": gpu_ad.get("DeviceName", "Unknown"),
         "memory_mb": gpu_ad.get("GlobalMemoryMb"),
@@ -160,16 +147,14 @@ def _format_gpu_record(
     }
 
 
-def query_gpus(pool: str | None = None, include_unavailable: bool = False) -> list[dict[str, Any]]:
+def query_gpus() -> list[dict[str, Any]]:
     """Query HTCondor collector for Startd ads with GPUs."""
-    collector = htcondor2.Collector(pool) if pool else htcondor2.Collector()
-    constraint = "TotalSlotGPUs > 0 || GPUs > 0" if include_unavailable else "GPUs > 0"
-    ads = collector.query(htcondor2.AdType.Startd, constraint=constraint)
+    ads = htcondor2.Collector().query(htcondor2.AdType.Startd, constraint="GPUs > 0")
 
     results: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for ad in ads:
-        for gpu in _extract_gpus_from_ad(ad, include_unavailable=include_unavailable):
+        for gpu in _extract_gpus_from_ad(ad):
             dedup_key = (gpu["machine"], gpu["slot"], gpu["id"])
             if dedup_key not in seen:
                 seen.add(dedup_key)
@@ -263,7 +248,7 @@ def _classad_escape(value: str) -> str:
 
 def _cmd_list(args: argparse.Namespace) -> int:
     try:
-        gpus = query_gpus(include_unavailable=False)
+        gpus = query_gpus()
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1
@@ -285,7 +270,7 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        avail_gpus = query_gpus(include_unavailable=False)
+        avail_gpus = query_gpus()
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1
@@ -293,18 +278,7 @@ def _cmd_shell(args: argparse.Namespace) -> int:
     needle = pattern.lower()
     matched = [g for g in avail_gpus if needle in g["name"].lower()]
     if not matched:
-        try:
-            all_gpus = query_gpus(include_unavailable=True)
-            all_matched = [g for g in all_gpus if needle in g["name"].lower()]
-        except Exception:
-            all_matched = []
-        if all_matched:
-            print(
-                f"No available GPU matching {pattern!r} (found {len(all_matched)} claimed/unavailable).",
-                file=sys.stderr,
-            )
-        else:
-            print(f"No available GPU matching {pattern!r} found in HTCondor.", file=sys.stderr)
+        print(f"No GPU matching {pattern!r} found in HTCondor.", file=sys.stderr)
         return 1
 
     if args.memory is not None:
@@ -483,9 +457,9 @@ def _parse_arch_spec(spec: str) -> tuple[str, str]:
     raise ValueError(f"Invalid GPU architecture specification: {spec!r}")
 
 
-def _detect_condor_gpu_targets(pool: str | None = None) -> list[tuple[str, str]]:
+def _detect_condor_gpu_targets() -> list[tuple[str, str]]:
     """Query HTCondor for available GPU architectures as unique (backend, arch_name) pairs."""
-    gpus = query_gpus(pool=pool, include_unavailable=True)
+    gpus = query_gpus()
     targets: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for g in gpus:
@@ -665,7 +639,6 @@ def _run_build_targets(
     local_repo_basename: str,
     ccache_dir: str,
     cmake_args: str | None,
-    pool: str | None,
     no_wait: bool,
     dry_run: bool,
 ) -> int:
@@ -753,7 +726,7 @@ def _run_build_targets(
         file=sys.stderr,
     )
     try:
-        cluster_id = _submit_cluster(jobs, cluster_log, pool=pool)
+        cluster_id = _submit_cluster(jobs, cluster_log)
     except Exception as exc:
         print(f"Error submitting build cluster: {exc}", file=sys.stderr)
         return 1
@@ -788,7 +761,7 @@ def _run_build_targets(
         else:
             print(f"[{job['stack_name']}] OK -> {job['dest_binary']}")
 
-    _wait_cluster_events(cluster_id, cluster_log, len(jobs), pool=pool, on_done=_on_done)
+    _wait_cluster_events(cluster_id, cluster_log, len(jobs), on_done=_on_done)
     if _CANCEL_EVENT.is_set():
         return 130
     return 1 if failed else 0
@@ -872,7 +845,6 @@ def _cmd_build(args: argparse.Namespace) -> int:
         local_repo_basename=local_repo_basename,
         ccache_dir=args.ccache_dir,
         cmake_args=args.cmake_args,
-        pool=None,
         no_wait=args.no_wait,
         dry_run=args.dry_run,
     )
@@ -882,30 +854,28 @@ _LOG_LOCK = threading.Lock()
 _ACTIVE_TRACKER: "_GpuProgressTracker | None" = None
 _CANCEL_EVENT = threading.Event()
 _ACTIVE_TRACK_LOCK = threading.Lock()
-_ACTIVE_CLUSTERS: dict[str, set[str]] = {}
+_ACTIVE_CLUSTERS: set[str] = set()
 _ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
 _CLEANUP_LOCK = threading.Lock()
 _CLEANED_UP = False
 
 
-def _record_submitted_cluster(stdout: str, pool: str | None) -> str | None:
+def _record_submitted_cluster(stdout: str) -> str | None:
     match = re.search(r"submitted to cluster (\d+)", stdout)
     if not match:
         return None
     cluster_id = match.group(1)
     with _ACTIVE_TRACK_LOCK:
-        _ACTIVE_CLUSTERS.setdefault(pool or "", set()).add(cluster_id)
+        _ACTIVE_CLUSTERS.add(cluster_id)
     return cluster_id
 
 
-def _untrack_cluster(cluster_id: str | None, pool: str | None) -> None:
+def _untrack_cluster(cluster_id: str | None) -> None:
     if not cluster_id:
         return
     with _ACTIVE_TRACK_LOCK:
         if not _CANCEL_EVENT.is_set():
-            s = _ACTIVE_CLUSTERS.get(pool or "")
-            if s is not None:
-                s.discard(cluster_id)
+            _ACTIVE_CLUSTERS.discard(cluster_id)
 
 
 def _run_cancellable_wait(log_path: str) -> int:
@@ -938,37 +908,27 @@ def _cleanup_on_interrupt() -> None:
             _ACTIVE_TRACKER = None
         with _ACTIVE_TRACK_LOCK:
             procs = list(_ACTIVE_PROCS)
-            clusters_by_pool = {k: sorted(v, key=int) for k, v in _ACTIVE_CLUSTERS.items() if v}
+            cids = sorted(_ACTIVE_CLUSTERS, key=int)
             _ACTIVE_CLUSTERS.clear()
         for proc in procs:
             try:
                 proc.terminate()
             except Exception:
                 pass
-        total_jobs = sum(len(v) for v in clusters_by_pool.values())
-        for pool_key, cids in clusters_by_pool.items():
-            cmd = ["condor_rm"]
-            if pool_key:
-                cmd.extend(["-pool", pool_key])
-            cmd.extend(cids)
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if total_jobs > 0:
-            print(f"\nInterrupted; removed {total_jobs} HTCondor job(s).", file=sys.stderr)
+        if cids:
+            subprocess.run(["condor_rm", *cids], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print(f"\nInterrupted; removed {len(cids)} HTCondor job(s).", file=sys.stderr)
         else:
             print("\nInterrupted.", file=sys.stderr)
 
 
-def _get_schedd(pool: str | None = None) -> htcondor2.Schedd:
-    if pool:
-        collector = htcondor2.Collector(pool)
-        return htcondor2.Schedd(collector.locate(htcondor2.DaemonType.Schedd))
+def _get_schedd() -> htcondor2.Schedd:
     return htcondor2.Schedd()
 
 
 def _submit_cluster(
     jobs: list[dict[str, Any]],
     log_path: str,
-    pool: str | None = None,
 ) -> str:
     """Write scripts for all jobs and submit them as a single HTCondor cluster."""
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -981,7 +941,7 @@ def _submit_cluster(
         try:
             avail_gpu_names = {
                 g["name"]
-                for g in query_gpus(pool=pool, include_unavailable=False)
+                for g in query_gpus()
                 if g.get("state") == "Unclaimed"
             }
         except Exception:
@@ -1063,11 +1023,11 @@ priority = $(JobPrio)
 +HtllamaMemClocks = $(HtllamaMemClocksExpr)
 """)
 
-    schedd = _get_schedd(pool)
+    schedd = _get_schedd()
     res = schedd.submit(sub, itemdata=iter(items))
     cluster_id = str(res.cluster())
     with _ACTIVE_TRACK_LOCK:
-        _ACTIVE_CLUSTERS.setdefault(pool or "", set()).add(cluster_id)
+        _ACTIVE_CLUSTERS.add(cluster_id)
     return cluster_id
 
 
@@ -1075,7 +1035,6 @@ def _wait_cluster_events(
     cluster_id: str,
     log_path: str,
     num_procs: int,
-    pool: str | None = None,
     on_execute: Any = None,
     on_done: Any = None,
     gpu_names_by_proc: dict[int, str] | None = None,
@@ -1098,7 +1057,7 @@ def _wait_cluster_events(
         try:
             avail_names = {
                 g["name"]
-                for g in query_gpus(pool=pool, include_unavailable=False)
+                for g in query_gpus()
                 if g.get("state") == "Unclaimed"
             }
         except Exception:
@@ -1113,7 +1072,7 @@ def _wait_cluster_events(
         if not procs_by_prio:
             return
         try:
-            schedd = _get_schedd(pool)
+            schedd = _get_schedd()
             for prio_val, p_ids in procs_by_prio.items():
                 proc_expr = " || ".join(f"ProcId == {p}" for p in p_ids)
                 schedd.edit(
@@ -1153,7 +1112,7 @@ def _wait_cluster_events(
                 ):
                     if ev.type == htcondor2.JobEventType.JOB_HELD:
                         try:
-                            _get_schedd(pool).act(
+                            _get_schedd().act(
                                 htcondor2.JobAction.Remove,
                                 f"ClusterId == {cid_int} && ProcId == {proc}",
                             )
@@ -1169,7 +1128,7 @@ def _wait_cluster_events(
     finally:
         jel.close()
         if not _CANCEL_EVENT.is_set() and len(done_procs) >= num_procs:
-            _untrack_cluster(cluster_id, pool)
+            _untrack_cluster(cluster_id)
     return done_procs
 
 
@@ -1862,19 +1821,16 @@ def _submit_and_wait_single_bench(
     with open(item["submit_path"], "w", encoding="utf-8") as f:
         f.write(item["submit_content"])
 
-    cmd = ["condor_submit"]
-    if item["pool"]:
-        cmd.extend(["-pool", item["pool"]])
-    cmd.append(item["submit_path"])
+    cmd = ["condor_submit", item["submit_path"]]
 
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         _log(f"Error submitting bench job for {label!r}: {res.stderr.strip() or res.stdout.strip()}")
         return True, None
-    cluster_id = _record_submitted_cluster(res.stdout, item["pool"])
+    cluster_id = _record_submitted_cluster(res.stdout)
 
     wait_rc = _run_cancellable_wait(log_path)
-    _untrack_cluster(cluster_id, item["pool"])
+    _untrack_cluster(cluster_id)
     if _CANCEL_EVENT.is_set():
         return True, None
     exit_code = _job_exit_code_from_log(log_path)
@@ -1970,7 +1926,7 @@ def _start_parallel_builds(
                             rc_box[0] = 1
                             ev.set()
 
-                jobs_by_pool: dict[str | None, list[dict[str, Any]]] = {}
+                build_jobs: list[dict[str, Any]] = []
                 for commit_hash, targets in needed_builds_by_commit.items():
                     if commit_hash not in repo_by_commit:
                         continue
@@ -1982,7 +1938,6 @@ def _start_parallel_builds(
                         request_memory_mb = cfg["request_memory_mb"]
                         ccache_dir = cfg["ccache_dir"]
                         cmake_args = cfg["cmake_args"]
-                        pool = cfg["pool"]
 
                         stack_dir = os.path.join(output_base, commit_hash, target_name)
                         dest_binary = os.path.join(stack_dir, "llama-bench")
@@ -2002,7 +1957,7 @@ def _start_parallel_builds(
                             ccache_dir=ccache_dir,
                             extra_cmake_args=cmake_args,
                         )
-                        jobs_by_pool.setdefault(pool, []).append({
+                        build_jobs.append({
                             "commit_hash": commit_hash,
                             "stack": stack,
                             "backend": backend,
@@ -2023,47 +1978,46 @@ def _start_parallel_builds(
                             "stale_paths": (log_path, dest_binary),
                         })
 
-                for pool, pool_jobs in jobs_by_pool.items():
-                    if _CANCEL_EVENT.is_set():
-                        break
-                    first_job = pool_jobs[0]
+                if build_jobs and not _CANCEL_EVENT.is_set():
+                    first_job = build_jobs[0]
                     cluster_log = os.path.join(
                         first_job["output_base"], first_job["commit_hash"], "build_cluster.log"
                     )
+                    cluster_id: str | None = None
                     try:
-                        cluster_id = _submit_cluster(pool_jobs, cluster_log, pool=pool)
+                        cluster_id = _submit_cluster(build_jobs, cluster_log)
                     except Exception as exc:
                         _log(f"Error submitting build cluster: {exc}")
-                        for j in pool_jobs:
+                        for j in build_jobs:
                             ev, rc_box = build_events[(j["commit_hash"], j["stack"], j["arch"])]
                             rc_box[0] = 1
                             ev.set()
-                        continue
 
-                    def _on_done(proc_id: int, rc: int | None, pj: list[dict[str, Any]] = pool_jobs) -> None:
-                        j = pj[proc_id]
-                        ev, rc_box = build_events[(j["commit_hash"], j["stack"], j["arch"])]
-                        try:
-                            staged = os.path.join(j["out_dir"], "llama-bench")
-                            if os.path.isfile(staged):
-                                os.replace(staged, j["dest_binary"])
-                            if os.path.isdir(j["out_dir"]):
-                                try:
-                                    os.rmdir(j["out_dir"])
-                                except OSError:
-                                    pass
-                            if (rc is not None and rc != 0) or not os.path.isfile(j["dest_binary"]):
-                                rc_box[0] = 1
-                                _log(
-                                    f"[{j['target_name']} @ {j['commit_hash'][:12]}] FAILED (exit_code={rc}). "
-                                    f"Check {j['err_path']} and {j['out_path']}."
-                                )
-                            else:
-                                rc_box[0] = 0
-                        finally:
-                            ev.set()
+                    if cluster_id is not None:
+                        def _on_done(proc_id: int, rc: int | None, pj: list[dict[str, Any]] = build_jobs) -> None:
+                            j = pj[proc_id]
+                            ev, rc_box = build_events[(j["commit_hash"], j["stack"], j["arch"])]
+                            try:
+                                staged = os.path.join(j["out_dir"], "llama-bench")
+                                if os.path.isfile(staged):
+                                    os.replace(staged, j["dest_binary"])
+                                if os.path.isdir(j["out_dir"]):
+                                    try:
+                                        os.rmdir(j["out_dir"])
+                                    except OSError:
+                                        pass
+                                if (rc is not None and rc != 0) or not os.path.isfile(j["dest_binary"]):
+                                    rc_box[0] = 1
+                                    _log(
+                                        f"[{j['target_name']} @ {j['commit_hash'][:12]}] FAILED (exit_code={rc}). "
+                                        f"Check {j['err_path']} and {j['out_path']}."
+                                    )
+                                else:
+                                    rc_box[0] = 0
+                            finally:
+                                ev.set()
 
-                    _wait_cluster_events(cluster_id, cluster_log, len(pool_jobs), pool=pool, on_done=_on_done)
+                        _wait_cluster_events(cluster_id, cluster_log, len(build_jobs), on_done=_on_done)
         finally:
             for ref_name in pinned_refs:
                 subprocess.run(
@@ -2125,7 +2079,7 @@ def _prepare_bench_plan(
             return 1, [], [], {}
 
     try:
-        all_gpus = query_gpus(include_unavailable=True)
+        all_gpus = query_gpus()
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1, [], [], {}
@@ -2303,7 +2257,6 @@ def _prepare_bench_plan(
                     "request_memory_mb": build_memory_mb,
                     "ccache_dir": args.ccache_dir,
                     "cmake_args": args.cmake_args,
-                    "pool": None,
                 }
 
             out_dir = os.path.join(job_dir, "out")
@@ -2411,7 +2364,6 @@ def _prepare_bench_plan(
                 "gpu_clocks": eff_gpu_clocks,
                 "mem_clocks": eff_mem_clocks,
                 "bench_cmd_args": " ".join(bench_cmd_parts[1:]),
-                "pool": None,
                 "binary_path": binary_path,
                 "job_dir": job_dir,
                 "job_subdir": job_subdir,
@@ -2476,7 +2428,7 @@ def _run_bench_for_commit(
             return 1, None, []
 
     try:
-        all_gpus = query_gpus(include_unavailable=True)
+        all_gpus = query_gpus()
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1, None, []
@@ -2629,7 +2581,6 @@ def _run_bench_for_commit(
             local_repo_basename=local_repo_basename,
             ccache_dir=args.ccache_dir,
             cmake_args=args.cmake_args,
-            pool=None,
             no_wait=False,
             dry_run=args.dry_run,
         )
@@ -2867,7 +2818,6 @@ def _run_bench_for_commit(
         cluster_id,
         cluster_log,
         len(jobs),
-        pool=None,
         on_done=_on_done,
         gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(jobs)},
     )
@@ -3179,7 +3129,6 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             cluster_id,
             cluster_log,
             len(ready_jobs),
-            pool=None,
             on_execute=_on_exec,
             on_done=_on_done,
             gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_jobs)},
@@ -3401,7 +3350,6 @@ def _build_compare_pair_job(
         "gpus": new_item["gpus"],
         "cpus": new_item["cpus"],
         "request_memory_mb": new_item["request_memory_mb"],
-        "pool": new_item["pool"],
         "base_hash": base_hash,
         "new_hash": new_hash,
         "base_binary_path": base_item["binary_path"],
@@ -3479,21 +3427,18 @@ def _submit_and_wait_compare_pair(
     if _CANCEL_EVENT.is_set():
         return True, None, None
 
-    cmd = ["condor_submit"]
-    if pair_job["pool"]:
-        cmd.extend(["-pool", pair_job["pool"]])
-    cmd.append(pair_job["submit_path"])
+    cmd = ["condor_submit", pair_job["submit_path"]]
 
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         _log(f"Error submitting compare job for {label!r}: {res.stderr.strip() or res.stdout.strip()}")
         return True, None, None
-    cluster_id = _record_submitted_cluster(res.stdout, pair_job["pool"])
+    cluster_id = _record_submitted_cluster(res.stdout)
 
     try:
         wait_rc = _run_cancellable_wait(pair_job["log_path"])
     finally:
-        _untrack_cluster(cluster_id, pair_job["pool"])
+        _untrack_cluster(cluster_id)
     if _CANCEL_EVENT.is_set():
         return True, None, None
     exit_code = _job_exit_code_from_log(pair_job["log_path"])
@@ -3871,7 +3816,6 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             cluster_id,
             cluster_log,
             len(ready_pairs),
-            pool=None,
             on_execute=_on_exec,
             on_done=_on_done,
             gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_pairs)},
@@ -3932,10 +3876,9 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-def _query_machines(pool: str | None = None) -> list[dict[str, Any]]:
+def _query_machines() -> list[dict[str, Any]]:
     """Query HTCondor collector for unique execute machines with total CPUs and RAM."""
-    collector = htcondor2.Collector(pool) if pool else htcondor2.Collector()
-    ads = collector.query(
+    ads = htcondor2.Collector().query(
         htcondor2.AdType.Startd,
         projection=["Machine", "TotalCpus", "DetectedCpus", "TotalMemory", "DetectedMemory"],
     )
@@ -4365,7 +4308,6 @@ END {
                 "metrics_path": metrics_path,
                 "script_content": script_content,
                 "submit_content": submit_content,
-                "pool": None,
                 "requirements": f'Machine == "{_classad_escape(machine_name)}"',
                 "disk": "15G",
                 "input_files": [repo_dir],
@@ -4389,13 +4331,12 @@ def _execute_bench_build_jobs(
 
     failed = False
     results: list[dict[str, Any]] = []
-    pool = all_jobs[0]["pool"]
     cluster_log = os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(all_jobs[0]["job_dir"]))),
         "bench_build_cluster.log",
     )
     try:
-        cluster_id = _submit_cluster(all_jobs, cluster_log, pool=pool)
+        cluster_id = _submit_cluster(all_jobs, cluster_log)
         _log(f"Submitted {len(all_jobs)} bench-build job(s) to cluster {cluster_id}.")
 
         def _on_exec(proc_id: int) -> None:
@@ -4448,7 +4389,6 @@ def _execute_bench_build_jobs(
             cluster_id,
             cluster_log,
             len(all_jobs),
-            pool=pool,
             on_execute=_on_exec,
             on_done=_on_done,
         )
