@@ -357,37 +357,46 @@ def _parse_pr_ref(commit: str) -> str | None:
     return None
 
 
+def _run_git_logged(args: list[str]) -> None:
+    res = subprocess.run(args, capture_output=True, text=True)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        if detail:
+            _log(detail)
+        raise subprocess.CalledProcessError(res.returncode, args, output=res.stdout, stderr=res.stderr)
+
+
 def _checkout_local_repo(repo_dir: str, commit: str, repo_url: str) -> None:
     """Ensure repo_dir exists as a git clone of llama.cpp and check out commit (or PR)."""
     if not os.path.exists(repo_dir):
-        print(f"Cloning {repo_url} into {repo_dir}...", file=sys.stderr)
-        subprocess.run(["git", "clone", repo_url, repo_dir], check=True)
+        _log(f"Cloning {repo_url} into {repo_dir}...")
+        _run_git_logged(["git", "clone", "--quiet", repo_url, repo_dir])
     elif not os.path.exists(os.path.join(repo_dir, ".git")):
         raise RuntimeError(f"Directory {repo_dir!r} exists but is not a git repository.")
 
     pr_ref = _parse_pr_ref(commit)
     if pr_ref is not None:
-        print(f"Fetching and checking out {commit} ({pr_ref}) in {repo_dir}...", file=sys.stderr)
-        subprocess.run(["git", "-C", repo_dir, "fetch", "origin", pr_ref], check=True)
-        subprocess.run(["git", "-C", repo_dir, "checkout", "FETCH_HEAD"], check=True)
+        _log(f"Fetching and checking out {commit} ({pr_ref}) in {repo_dir}...")
+        _run_git_logged(["git", "-C", repo_dir, "fetch", "--quiet", "origin", pr_ref])
+        _run_git_logged(["git", "-C", repo_dir, "checkout", "--quiet", "FETCH_HEAD"])
         return
 
-    print(f"Checking out {commit} in {repo_dir}...", file=sys.stderr)
+    _log(f"Checking out {commit} in {repo_dir}...")
     res = subprocess.run(
-        ["git", "-C", repo_dir, "checkout", commit],
+        ["git", "-C", repo_dir, "checkout", "--quiet", commit],
         capture_output=True,
         text=True,
     )
     if res.returncode != 0:
-        subprocess.run(["git", "-C", repo_dir, "fetch", "--all", "--tags"], check=True)
+        _run_git_logged(["git", "-C", repo_dir, "fetch", "--quiet", "--all", "--tags"])
         res = subprocess.run(
-            ["git", "-C", repo_dir, "checkout", commit],
+            ["git", "-C", repo_dir, "checkout", "--quiet", commit],
             capture_output=True,
             text=True,
         )
         if res.returncode != 0:
-            subprocess.run(["git", "-C", repo_dir, "fetch", "origin", commit], check=True)
-            subprocess.run(["git", "-C", repo_dir, "checkout", commit], check=True)
+            _run_git_logged(["git", "-C", repo_dir, "fetch", "--quiet", "origin", commit])
+            _run_git_logged(["git", "-C", repo_dir, "checkout", "--quiet", commit])
 
 
 def _resolve_remote_commit_hash(commit: str, repo_url: str) -> str:
@@ -926,7 +935,7 @@ def _submit_cluster(
 
     gpu_names = {job.get("gpu_name") for job in jobs if job.get("gpu_name")}
     avail_gpu_names: set[str] | None = None
-    if len(gpu_names) > 1:
+    if gpu_names:
         try:
             avail_gpu_names = {
                 g["name"]
@@ -1034,7 +1043,7 @@ def _wait_cluster_events(
     done_procs: dict[int, int | None] = {}
     last_prio_by_gpu: dict[str, int] = {}
     last_prio_sync = 0.0
-    track_dynamic_prio = bool(gpu_names_by_proc and len(set(gpu_names_by_proc.values())) > 1)
+    track_dynamic_prio = bool(gpu_names_by_proc)
 
     def _sync_gpu_priorities() -> None:
         nonlocal last_prio_sync
@@ -2100,7 +2109,16 @@ def _prepare_bench_plan(
             unique_gpus.append({**g, "arch": arch})
 
     if not unique_gpus:
-        print("Error: no matching GPUs found in HTCondor.", file=sys.stderr)
+        section_part = f" for section [benchmarks.{case_name}]" if case_name else ""
+        filter_parts: list[str] = []
+        if args.gpu:
+            filter_parts.append(f"gpu={args.gpu}")
+        if args.exclude_gpu:
+            filter_parts.append(f"exclude-gpu={args.exclude_gpu}")
+        if args.arch:
+            filter_parts.append(f"arch={args.arch}")
+        filter_suffix = f" ({', '.join(filter_parts)})" if filter_parts else ""
+        print(f"Error: no matching GPUs found in HTCondor{section_part}{filter_suffix}.", file=sys.stderr)
         return 1, [], [], {}
 
     pair_candidates: list[tuple[str, dict[str, Any]]] = []
@@ -2442,7 +2460,16 @@ def _run_bench_for_commit(
             unique_gpus.append({**g, "arch": arch})
 
     if not unique_gpus:
-        print("Error: no matching GPUs found in HTCondor.", file=sys.stderr)
+        section_part = f" for section [benchmarks.{case_name}]" if case_name else ""
+        filter_parts: list[str] = []
+        if args.gpu:
+            filter_parts.append(f"gpu={args.gpu}")
+        if args.exclude_gpu:
+            filter_parts.append(f"exclude-gpu={args.exclude_gpu}")
+        if args.arch:
+            filter_parts.append(f"arch={args.arch}")
+        filter_suffix = f" ({', '.join(filter_parts)})" if filter_parts else ""
+        print(f"Error: no matching GPUs found in HTCondor{section_part}{filter_suffix}.", file=sys.stderr)
         return 1, None, []
 
     try:
@@ -3003,23 +3030,28 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     failed = False
     all_collected = list(all_cached)
-    try:
-        if coord_thread is not None:
-            coord_thread.join()
-        if _CANCEL_EVENT.is_set():
-            return 130
+    results_lock = threading.Lock()
+    bench_base = os.path.abspath(os.path.expanduser(args.output))
 
+    def _run_bench_wave(wave_items: list[dict[str, Any]], log_suffix: str) -> None:
+        nonlocal failed
         ready_jobs: list[dict[str, Any]] = []
-        for item in pending_items:
+        for item in wave_items:
             ev_entry = build_events.get((item["commit_hash"], item["stack"], item["arch"]))
             if ev_entry is not None:
-                _, rc_box = ev_entry
+                ev, rc_box = ev_entry
+                ev.wait()
+                if _CANCEL_EVENT.is_set():
+                    with results_lock:
+                        failed = True
+                    return
                 if rc_box[0] != 0 or not os.path.isfile(item["binary_path"]):
                     _log(
                         f"[{item['label']}] Skipping benchmark because build "
                         f"{item['stack']}-{item['arch']} ({item['commit_hash'][:12]}) failed."
                     )
-                    failed = True
+                    with results_lock:
+                        failed = True
                     if tracker is not None:
                         tracker.advance((item["gpu_name"], item["arch"]), failed=True)
                     continue
@@ -3039,74 +3071,104 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             if tracker is not None:
                 tracker.set_status((item["gpu_name"], item["arch"]), "queued")
 
-        if ready_jobs:
-            bench_base = os.path.abspath(os.path.expanduser(args.output))
-            cluster_log = os.path.join(bench_base, commit_hash, "bench_cluster.log")
-            cluster_id = _submit_cluster(ready_jobs, cluster_log, pool=args.pool)
-            _log(f"Submitted {len(ready_jobs)} bench job(s) to cluster {cluster_id}.")
+        if not ready_jobs or _CANCEL_EVENT.is_set():
+            return
 
-            def _on_exec(proc_id: int) -> None:
-                if tracker is not None:
-                    it = ready_jobs[proc_id]
-                    tracker.set_status((it["gpu_name"], it["arch"]), "running")
+        cluster_log = os.path.join(bench_base, commit_hash, f"bench_cluster{log_suffix}.log")
+        cluster_id = _submit_cluster(ready_jobs, cluster_log, pool=args.pool)
+        _log(f"Submitted {len(ready_jobs)} bench job(s) to cluster {cluster_id}.")
 
-            def _on_done(proc_id: int, rc: int | None) -> None:
-                nonlocal failed
+        def _on_exec(proc_id: int) -> None:
+            if tracker is not None:
                 it = ready_jobs[proc_id]
-                gk = (it["gpu_name"], it["arch"])
-                staged_json = os.path.join(it["out_dir"], "bench.json")
-                model_dest_jsons = it.get("model_dest_jsons") or [("default", it["dest_json"])]
-                staged_ok = False
-                rows: list[dict[str, Any]] = []
-                if (rc is None or rc == 0) and os.path.isfile(staged_json):
-                    try:
-                        rows = _save_split_bench_json(staged_json, model_dest_jsons)
-                        os.unlink(staged_json)
-                        staged_ok = True
-                    except Exception as exc:
-                        _log(f"[{it['label']}] FAILED to parse/split {staged_json}: {exc}")
-                if os.path.isdir(it["out_dir"]):
-                    try:
-                        os.rmdir(it["out_dir"])
-                    except OSError:
-                        pass
+                tracker.set_status((it["gpu_name"], it["arch"]), "running")
 
-                if not staged_ok:
+        def _on_done(proc_id: int, rc: int | None) -> None:
+            nonlocal failed
+            it = ready_jobs[proc_id]
+            gk = (it["gpu_name"], it["arch"])
+            staged_json = os.path.join(it["out_dir"], "bench.json")
+            model_dest_jsons = it.get("model_dest_jsons") or [("default", it["dest_json"])]
+            staged_ok = False
+            rows: list[dict[str, Any]] = []
+            if (rc is None or rc == 0) and os.path.isfile(staged_json):
+                try:
+                    rows = _save_split_bench_json(staged_json, model_dest_jsons)
+                    os.unlink(staged_json)
+                    staged_ok = True
+                except Exception as exc:
+                    _log(f"[{it['label']}] FAILED to parse/split {staged_json}: {exc}")
+            if os.path.isdir(it["out_dir"]):
+                try:
+                    os.rmdir(it["out_dir"])
+                except OSError:
+                    pass
+
+            if not staged_ok:
+                with results_lock:
                     failed = True
-                    _log(
-                        f"[{it['label']}] FAILED (exit_code={rc}). "
-                        f"Check {it['err_path']} and {it['out_path']}."
-                    )
-                    if tracker is not None:
-                        tracker.advance(gk, failed=True)
-                    return
-
-                entry: dict[str, Any] = {
-                    "stack": it["stack"],
-                    "arch": it["arch"],
-                    "gpu_name": it["gpu_name"],
-                    "run_index": it["run_index"] if it["run_index"] is not None else 1,
-                    "drop_reps": it["drop_reps"],
-                    "gpu_clocks": it.get("gpu_clocks"),
-                    "mem_clocks": it.get("mem_clocks"),
-                    "json_path": it["dest_json"],
-                    "rows": rows,
-                }
-                if it.get("case_name") is not None:
-                    entry["case"] = it["case_name"]
-                all_collected.append(entry)
+                _log(
+                    f"[{it['label']}] FAILED (exit_code={rc}). "
+                    f"Check {it['err_path']} and {it['out_path']}."
+                )
                 if tracker is not None:
-                    tracker.advance(gk, failed=False)
+                    tracker.advance(gk, failed=True)
+                return
 
-            _wait_cluster_events(
-                cluster_id,
-                cluster_log,
-                len(ready_jobs),
-                pool=args.pool,
-                on_execute=_on_exec,
-                on_done=_on_done,
-                gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_jobs)},
-            )
+            entry: dict[str, Any] = {
+                "stack": it["stack"],
+                "arch": it["arch"],
+                "gpu_name": it["gpu_name"],
+                "run_index": it["run_index"] if it["run_index"] is not None else 1,
+                "drop_reps": it["drop_reps"],
+                "gpu_clocks": it.get("gpu_clocks"),
+                "mem_clocks": it.get("mem_clocks"),
+                "json_path": it["dest_json"],
+                "rows": rows,
+            }
+            if it.get("case_name") is not None:
+                entry["case"] = it["case_name"]
+            with results_lock:
+                all_collected.append(entry)
+            if tracker is not None:
+                tracker.advance(gk, failed=False)
+
+        _wait_cluster_events(
+            cluster_id,
+            cluster_log,
+            len(ready_jobs),
+            pool=args.pool,
+            on_execute=_on_exec,
+            on_done=_on_done,
+            gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_jobs)},
+        )
+
+    try:
+        ready_now: list[dict[str, Any]] = []
+        build_waves: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for item in pending_items:
+            bkey = (item["commit_hash"], item["stack"], item["arch"])
+            if bkey in build_events:
+                build_waves.setdefault(bkey, []).append(item)
+            else:
+                ready_now.append(item)
+
+        wave_threads: list[threading.Thread] = []
+        if ready_now:
+            t = threading.Thread(target=_run_bench_wave, args=(ready_now, ""), daemon=True)
+            t.start()
+            wave_threads.append(t)
+        for (_, stack, arch), w_items in build_waves.items():
+            t = threading.Thread(target=_run_bench_wave, args=(w_items, f"_{stack}_{arch}"), daemon=True)
+            t.start()
+            wave_threads.append(t)
+
+        while any(t.is_alive() for t in wave_threads):
+            for t in wave_threads:
+                t.join(timeout=0.5)
+
+        if coord_thread is not None and not _CANCEL_EVENT.is_set():
+            coord_thread.join()
     except KeyboardInterrupt:
         _cleanup_on_interrupt()
         raise
@@ -3626,19 +3688,22 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         tracker.start()
 
     failed = False
-    try:
-        if coord_thread is not None:
-            coord_thread.join()
-        if _CANCEL_EVENT.is_set():
-            return 130
+    results_lock = threading.Lock()
 
+    def _run_compare_wave(wave_pairs: list[dict[str, Any]], log_suffix: str) -> None:
+        nonlocal failed
         ready_pairs: list[dict[str, Any]] = []
-        for pj in pending_pair_jobs:
+        for pj in wave_pairs:
             skip_pair = False
             for ch in (pj["base_hash"], pj["new_hash"]):
                 ev_entry = build_events.get((ch, pj["stack"], pj["arch"]))
                 if ev_entry is not None:
-                    _, rc_box = ev_entry
+                    ev, rc_box = ev_entry
+                    ev.wait()
+                    if _CANCEL_EVENT.is_set():
+                        with results_lock:
+                            failed = True
+                        return
                     bin_path = pj["base_binary_path"] if ch == pj["base_hash"] else pj["new_binary_path"]
                     if rc_box[0] != 0 or not os.path.isfile(bin_path):
                         _log(
@@ -3648,7 +3713,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                         skip_pair = True
                         break
             if skip_pair:
-                failed = True
+                with results_lock:
+                    failed = True
                 if tracker is not None:
                     tracker.advance((pj["gpu_name"], pj["arch"]), failed=True)
                 continue
@@ -3673,95 +3739,129 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             if tracker is not None:
                 tracker.set_status((pj["gpu_name"], pj["arch"]), "queued")
 
-        if ready_pairs:
-            cluster_log = os.path.join(bench_base, new_hash, f"compare_{base_hash[:12]}", "compare_cluster.log")
-            cluster_id = _submit_cluster(ready_pairs, cluster_log, pool=args.pool)
-            _log(f"Submitted {len(ready_pairs)} compare job(s) to cluster {cluster_id}.")
+        if not ready_pairs or _CANCEL_EVENT.is_set():
+            return
 
-            def _on_exec(proc_id: int) -> None:
-                if tracker is not None:
-                    pj = ready_pairs[proc_id]
-                    tracker.set_status((pj["gpu_name"], pj["arch"]), "running")
+        cluster_log = os.path.join(
+            bench_base, new_hash, f"compare_{base_hash[:12]}", f"compare_cluster{log_suffix}.log"
+        )
+        cluster_id = _submit_cluster(ready_pairs, cluster_log, pool=args.pool)
+        _log(f"Submitted {len(ready_pairs)} compare job(s) to cluster {cluster_id}.")
 
-            def _on_done(proc_id: int, rc: int | None) -> None:
-                nonlocal failed
+        def _on_exec(proc_id: int) -> None:
+            if tracker is not None:
                 pj = ready_pairs[proc_id]
-                gk = (pj["gpu_name"], pj["arch"])
-                base_model_dests = pj.get("base_model_dests") or [("default", pj["base_dest_json"])]
-                new_model_dests = pj.get("new_model_dests") or [("default", pj["new_dest_json"])]
-                staged_base = os.path.join(pj["out_dir"], "base.json")
-                staged_new = os.path.join(pj["out_dir"], "new.json")
-                split_ok = False
-                base_rows: list[dict[str, Any]] = []
-                new_rows: list[dict[str, Any]] = []
-                if (
-                    (rc is None or rc == 0)
-                    and os.path.isfile(staged_base)
-                    and os.path.isfile(staged_new)
-                ):
-                    try:
-                        base_rows = _save_split_bench_json(staged_base, base_model_dests)
-                        new_rows = _save_split_bench_json(staged_new, new_model_dests)
-                        os.unlink(staged_base)
-                        os.unlink(staged_new)
-                        split_ok = True
-                    except Exception as exc:
-                        _log(f"[{pj['label']}] FAILED to parse/split output JSON: {exc}")
-                if os.path.isdir(pj["out_dir"]):
-                    try:
-                        os.rmdir(pj["out_dir"])
-                    except OSError:
-                        pass
+                tracker.set_status((pj["gpu_name"], pj["arch"]), "running")
 
-                if not split_ok:
+        def _on_done(proc_id: int, rc: int | None) -> None:
+            nonlocal failed
+            pj = ready_pairs[proc_id]
+            gk = (pj["gpu_name"], pj["arch"])
+            base_model_dests = pj.get("base_model_dests") or [("default", pj["base_dest_json"])]
+            new_model_dests = pj.get("new_model_dests") or [("default", pj["new_dest_json"])]
+            staged_base = os.path.join(pj["out_dir"], "base.json")
+            staged_new = os.path.join(pj["out_dir"], "new.json")
+            split_ok = False
+            base_rows: list[dict[str, Any]] = []
+            new_rows: list[dict[str, Any]] = []
+            if (
+                (rc is None or rc == 0)
+                and os.path.isfile(staged_base)
+                and os.path.isfile(staged_new)
+            ):
+                try:
+                    base_rows = _save_split_bench_json(staged_base, base_model_dests)
+                    new_rows = _save_split_bench_json(staged_new, new_model_dests)
+                    os.unlink(staged_base)
+                    os.unlink(staged_new)
+                    split_ok = True
+                except Exception as exc:
+                    _log(f"[{pj['label']}] FAILED to parse/split output JSON: {exc}")
+            if os.path.isdir(pj["out_dir"]):
+                try:
+                    os.rmdir(pj["out_dir"])
+                except OSError:
+                    pass
+
+            if not split_ok:
+                with results_lock:
                     failed = True
-                    _log(
-                        f"[{pj['label']}] FAILED (exit_code={rc}). "
-                        f"Check {pj['err_path']} and {pj['out_path']}."
-                    )
-                    if tracker is not None:
-                        tracker.advance(gk, failed=True)
-                    return
+                _log(
+                    f"[{pj['label']}] FAILED (exit_code={rc}). "
+                    f"Check {pj['err_path']} and {pj['out_path']}."
+                )
+                if tracker is not None:
+                    tracker.advance(gk, failed=True)
+                return
 
-                b_entry: dict[str, Any] = {
-                    "stack": pj["stack"],
-                    "arch": pj["arch"],
-                    "gpu_name": pj["gpu_name"],
-                    "run_index": pj["run_index"] if pj["run_index"] is not None else 1,
-                    "drop_reps": pj["drop_reps"],
-                    "gpu_clocks": pj.get("gpu_clocks"),
-                    "mem_clocks": pj.get("mem_clocks"),
-                    "json_path": pj["base_dest_json"],
-                    "rows": base_rows,
-                }
-                n_entry: dict[str, Any] = {
-                    "stack": pj["stack"],
-                    "arch": pj["arch"],
-                    "gpu_name": pj["gpu_name"],
-                    "run_index": pj["run_index"] if pj["run_index"] is not None else 1,
-                    "drop_reps": pj["drop_reps"],
-                    "gpu_clocks": pj.get("gpu_clocks"),
-                    "mem_clocks": pj.get("mem_clocks"),
-                    "json_path": pj["new_dest_json"],
-                    "rows": new_rows,
-                }
-                if pj.get("case_name") is not None:
-                    b_entry["case"] = pj["case_name"]
-                    n_entry["case"] = pj["case_name"]
+            b_entry: dict[str, Any] = {
+                "stack": pj["stack"],
+                "arch": pj["arch"],
+                "gpu_name": pj["gpu_name"],
+                "run_index": pj["run_index"] if pj["run_index"] is not None else 1,
+                "drop_reps": pj["drop_reps"],
+                "gpu_clocks": pj.get("gpu_clocks"),
+                "mem_clocks": pj.get("mem_clocks"),
+                "json_path": pj["base_dest_json"],
+                "rows": base_rows,
+            }
+            n_entry: dict[str, Any] = {
+                "stack": pj["stack"],
+                "arch": pj["arch"],
+                "gpu_name": pj["gpu_name"],
+                "run_index": pj["run_index"] if pj["run_index"] is not None else 1,
+                "drop_reps": pj["drop_reps"],
+                "gpu_clocks": pj.get("gpu_clocks"),
+                "mem_clocks": pj.get("mem_clocks"),
+                "json_path": pj["new_dest_json"],
+                "rows": new_rows,
+            }
+            if pj.get("case_name") is not None:
+                b_entry["case"] = pj["case_name"]
+                n_entry["case"] = pj["case_name"]
+            with results_lock:
                 base_collected.append(b_entry)
                 new_collected.append(n_entry)
-                if tracker is not None:
-                    tracker.advance(gk, failed=False)
+            if tracker is not None:
+                tracker.advance(gk, failed=False)
 
-            _wait_cluster_events(
-                cluster_id,
-                cluster_log,
-                len(ready_pairs),
-                pool=args.pool,
-                on_execute=_on_exec,
-                on_done=_on_done,
-                gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_pairs)},
-            )
+        _wait_cluster_events(
+            cluster_id,
+            cluster_log,
+            len(ready_pairs),
+            pool=args.pool,
+            on_execute=_on_exec,
+            on_done=_on_done,
+            gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_pairs)},
+        )
+
+    try:
+        ready_now: list[dict[str, Any]] = []
+        build_waves: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for pj in pending_pair_jobs:
+            needs_b = (pj["base_hash"], pj["stack"], pj["arch"]) in build_events
+            needs_n = (pj["new_hash"], pj["stack"], pj["arch"]) in build_events
+            if needs_b or needs_n:
+                build_waves.setdefault((pj["stack"], pj["arch"]), []).append(pj)
+            else:
+                ready_now.append(pj)
+
+        wave_threads: list[threading.Thread] = []
+        if ready_now:
+            t = threading.Thread(target=_run_compare_wave, args=(ready_now, ""), daemon=True)
+            t.start()
+            wave_threads.append(t)
+        for (stack, arch), w_pairs in build_waves.items():
+            t = threading.Thread(target=_run_compare_wave, args=(w_pairs, f"_{stack}_{arch}"), daemon=True)
+            t.start()
+            wave_threads.append(t)
+
+        while any(t.is_alive() for t in wave_threads):
+            for t in wave_threads:
+                t.join(timeout=0.5)
+
+        if coord_thread is not None and not _CANCEL_EVENT.is_set():
+            coord_thread.join()
     except KeyboardInterrupt:
         _cleanup_on_interrupt()
         raise
