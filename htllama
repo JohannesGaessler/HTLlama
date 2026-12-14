@@ -263,7 +263,7 @@ def _classad_escape(value: str) -> str:
 
 def _cmd_list(args: argparse.Namespace) -> int:
     try:
-        gpus = query_gpus(pool=args.pool, include_unavailable=args.all)
+        gpus = query_gpus(include_unavailable=False)
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1
@@ -285,7 +285,7 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        avail_gpus = query_gpus(pool=args.pool, include_unavailable=False)
+        avail_gpus = query_gpus(include_unavailable=False)
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1
@@ -294,7 +294,7 @@ def _cmd_shell(args: argparse.Namespace) -> int:
     matched = [g for g in avail_gpus if needle in g["name"].lower()]
     if not matched:
         try:
-            all_gpus = query_gpus(pool=args.pool, include_unavailable=True)
+            all_gpus = query_gpus(include_unavailable=True)
             all_matched = [g for g in all_gpus if needle in g["name"].lower()]
         except Exception:
             all_matched = []
@@ -349,8 +349,6 @@ def _cmd_shell(args: argparse.Namespace) -> int:
     )
 
     cmd = ["condor_submit", "-interactive"]
-    if args.pool:
-        cmd.extend(["-pool", args.pool])
 
     if args.dry_run:
         print("--- submit description ---")
@@ -818,7 +816,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             return 1
     else:
         try:
-            all_targets = _detect_condor_gpu_targets(pool=args.pool)
+            all_targets = _detect_condor_gpu_targets()
         except Exception as exc:
             print(f"Error querying HTCondor GPU architectures: {exc}", file=sys.stderr)
             return 1
@@ -874,7 +872,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         local_repo_basename=local_repo_basename,
         ccache_dir=args.ccache_dir,
         cmake_args=args.cmake_args,
-        pool=args.pool,
+        pool=None,
         no_wait=args.no_wait,
         dry_run=args.dry_run,
     )
@@ -2127,7 +2125,7 @@ def _prepare_bench_plan(
             return 1, [], [], {}
 
     try:
-        all_gpus = query_gpus(pool=args.pool, include_unavailable=True)
+        all_gpus = query_gpus(include_unavailable=True)
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1, [], [], {}
@@ -2305,7 +2303,7 @@ def _prepare_bench_plan(
                     "request_memory_mb": build_memory_mb,
                     "ccache_dir": args.ccache_dir,
                     "cmake_args": args.cmake_args,
-                    "pool": args.pool,
+                    "pool": None,
                 }
 
             out_dir = os.path.join(job_dir, "out")
@@ -2413,7 +2411,7 @@ def _prepare_bench_plan(
                 "gpu_clocks": eff_gpu_clocks,
                 "mem_clocks": eff_mem_clocks,
                 "bench_cmd_args": " ".join(bench_cmd_parts[1:]),
-                "pool": args.pool,
+                "pool": None,
                 "binary_path": binary_path,
                 "job_dir": job_dir,
                 "job_subdir": job_subdir,
@@ -2478,7 +2476,7 @@ def _run_bench_for_commit(
             return 1, None, []
 
     try:
-        all_gpus = query_gpus(pool=args.pool, include_unavailable=True)
+        all_gpus = query_gpus(include_unavailable=True)
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1, None, []
@@ -2631,7 +2629,7 @@ def _run_bench_for_commit(
             local_repo_basename=local_repo_basename,
             ccache_dir=args.ccache_dir,
             cmake_args=args.cmake_args,
-            pool=args.pool,
+            pool=None,
             no_wait=False,
             dry_run=args.dry_run,
         )
@@ -2807,7 +2805,7 @@ def _run_bench_for_commit(
         file=sys.stderr,
     )
     try:
-        cluster_id = _submit_cluster(jobs, cluster_log, pool=args.pool)
+        cluster_id = _submit_cluster(jobs, cluster_log)
     except Exception as exc:
         print(f"Error submitting bench cluster: {exc}", file=sys.stderr)
         return 1, commit_hash, []
@@ -2869,7 +2867,7 @@ def _run_bench_for_commit(
         cluster_id,
         cluster_log,
         len(jobs),
-        pool=args.pool,
+        pool=None,
         on_done=_on_done,
         gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(jobs)},
     )
@@ -3119,7 +3117,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             return
 
         cluster_log = os.path.join(bench_base, commit_hash, f"bench_cluster{log_suffix}.log")
-        cluster_id = _submit_cluster(ready_jobs, cluster_log, pool=args.pool)
+        cluster_id = _submit_cluster(ready_jobs, cluster_log)
         _log(f"Submitted {len(ready_jobs)} bench job(s) to cluster {cluster_id}.")
 
         def _on_exec(proc_id: int) -> None:
@@ -3181,7 +3179,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             cluster_id,
             cluster_log,
             len(ready_jobs),
-            pool=args.pool,
+            pool=None,
             on_execute=_on_exec,
             on_done=_on_done,
             gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_jobs)},
@@ -3789,7 +3787,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         cluster_log = os.path.join(
             bench_base, new_hash, f"compare_{base_hash[:12]}", f"compare_cluster{log_suffix}.log"
         )
-        cluster_id = _submit_cluster(ready_pairs, cluster_log, pool=args.pool)
+        cluster_id = _submit_cluster(ready_pairs, cluster_log)
         _log(f"Submitted {len(ready_pairs)} compare job(s) to cluster {cluster_id}.")
 
         def _on_exec(proc_id: int) -> None:
@@ -3873,7 +3871,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             cluster_id,
             cluster_log,
             len(ready_pairs),
-            pool=args.pool,
+            pool=None,
             on_execute=_on_exec,
             on_done=_on_done,
             gpu_names_by_proc={i: j["gpu_name"] for i, j in enumerate(ready_pairs)},
@@ -4367,7 +4365,7 @@ END {
                 "metrics_path": metrics_path,
                 "script_content": script_content,
                 "submit_content": submit_content,
-                "pool": args.pool,
+                "pool": None,
                 "requirements": f'Machine == "{_classad_escape(machine_name)}"',
                 "disk": "15G",
                 "input_files": [repo_dir],
@@ -4474,7 +4472,7 @@ def _cmd_bench_build(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        machines = _query_machines(pool=args.pool)
+        machines = _query_machines()
     except Exception as exc:
         print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
         return 1
@@ -4568,7 +4566,7 @@ def _cmd_compare_build(args: argparse.Namespace) -> int:
         print(f"Comparing build times NEW {new_hash[:12]} vs BASE {base_hash[:12]}...", file=sys.stderr)
 
         try:
-            machines = _query_machines(pool=args.pool)
+            machines = _query_machines()
         except Exception as exc:
             print(f"Error querying HTCondor collector: {exc}", file=sys.stderr)
             return 1
@@ -4680,15 +4678,6 @@ def _build_parser() -> argparse.ArgumentParser:
         description="List GPUs available in HTCondor (default) and launch interactive shells.",
     )
     parser.add_argument(
-        "--pool",
-        help="HTCondor collector host (defaults to configured pool).",
-    )
-    parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Include unavailable/claimed GPUs in addition to available ones.",
-    )
-    parser.add_argument(
         "--json",
         action="store_true",
         help="Output GPU list as JSON.",
@@ -4699,12 +4688,6 @@ def _build_parser() -> argparse.ArgumentParser:
     list_parser = subparsers.add_parser(
         "list",
         help="List GPUs available in HTCondor (default command).",
-    )
-    list_parser.add_argument("--pool", help="HTCondor collector host.")
-    list_parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Include unavailable/claimed GPUs.",
     )
     list_parser.add_argument(
         "--json",
@@ -4748,10 +4731,6 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=STACK_CHOICES,
         default="host",
         help="Execution stack/environment (default: host).",
-    )
-    shell_parser.add_argument(
-        "--pool",
-        help="HTCondor collector host (defaults to configured pool).",
     )
     shell_parser.add_argument(
         "--dry-run",
@@ -4824,10 +4803,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--cmake-args",
         default=None,
         help="Additional CMake arguments passed to configure.",
-    )
-    build_parser.add_argument(
-        "--pool",
-        help="HTCondor collector host (defaults to configured pool).",
     )
     build_parser.add_argument(
         "--no-wait",
@@ -5017,10 +4992,6 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Write markdown summary table to this file (default when using --config: ./out/<config>.md).",
         )
         p.add_argument(
-            "--pool",
-            help="HTCondor collector host (defaults to configured pool).",
-        )
-        p.add_argument(
             "--no-wait",
             "--detach",
             dest="no_wait",
@@ -5146,10 +5117,6 @@ def _build_parser() -> argparse.ArgumentParser:
             dest="markdown_out",
             default=None,
             help="Write markdown summary table to this file.",
-        )
-        p.add_argument(
-            "--pool",
-            help="HTCondor collector host (defaults to configured pool).",
         )
         p.add_argument(
             "-f",
