@@ -4926,7 +4926,7 @@ def _build_parser() -> argparse.ArgumentParser:
             help=f"Base output directory for benchmark JSON results (default: {DEFAULT_BENCH_DIR}).",
         )
         p.add_argument(
-            "--out",
+            "--md-out",
             dest="markdown_out",
             default=None,
             help="Write markdown summary table to this file (default when using --config: ./out/<config>.md).",
@@ -5053,7 +5053,7 @@ def _build_parser() -> argparse.ArgumentParser:
             help=f"Base directory for build benchmark artifacts (default: {DEFAULT_BENCH_BUILD_DIR}).",
         )
         p.add_argument(
-            "--out",
+            "--md-out",
             dest="markdown_out",
             default=None,
             help="Write markdown summary table to this file.",
